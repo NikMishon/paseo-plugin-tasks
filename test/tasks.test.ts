@@ -283,6 +283,23 @@ describe("paseo-plugin-tasks", () => {
     domain.updatePreset({ presetId: preset.id, providerId: "unknown-provider" });
     await expect(domain.delegate({ taskId: task.task.id, presetId: preset.id })).rejects.toThrow("Full permission mode is not supported");
     expect(createdWorkspaces).toHaveLength(1);
+
+    // A custom provider that extends claude lists Claude's modes: full uses its unattended one.
+    const withModes = {
+      ...mockPaseo,
+      providers: {
+        ...mockPaseo.providers,
+        listModes: vi.fn(async () => ({
+          modes: [{ id: "auto" }, { id: "acceptEdits" }, { id: "bypassPermissions", isUnattended: true }],
+        })),
+      },
+    };
+    domain.updatePreset({ presetId: preset.id, providerId: "zai", modelId: "glm-5.4" });
+    await domain.delegate({ taskId: task.task.id, presetId: preset.id }, withModes as never);
+    expect(createdAgents.at(-1)?.config).toMatchObject({ provider: "zai/glm-5.4", modeId: "bypassPermissions" });
+    domain.updatePreset({ presetId: preset.id, permissionMode: "auto" });
+    await domain.delegate({ taskId: task.task.id, presetId: preset.id }, withModes as never);
+    expect(createdAgents.at(-1)?.config).toMatchObject({ modeId: "auto" });
   });
 
   it("connects the CLI and MCP bridge on their first delegation without a prior RPC", async () => {

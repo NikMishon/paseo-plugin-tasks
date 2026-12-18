@@ -611,18 +611,50 @@ function slugifyBranchPart(text: string): string {
   );
 }
 
-function mapPermissionModeToModeId(
+const CLAUDE_MODE_IDS: Record<Preset["permissionMode"], string> = {
+  full: "bypassPermissions",
+  auto: "auto",
+  "accept-edits": "acceptEdits",
+};
+
+interface ProviderModeInfo {
+  id: string;
+  isUnattended?: boolean | null;
+}
+
+async function listProviderModes(paseo: PaseoApi, providerId: string): Promise<ProviderModeInfo[]> {
+  const providers = paseo.providers as unknown as {
+    listModes?: (provider: string) => Promise<{ modes?: ProviderModeInfo[] | null }>;
+  };
+  if (typeof providers.listModes !== "function") return [];
+  try {
+    return (await providers.listModes(providerId)).modes ?? [];
+  } catch {
+    return [];
+  }
+}
+
+async function mapPermissionModeToModeId(
+  paseo: PaseoApi,
   providerId: string,
   permissionMode: Preset["permissionMode"],
-): string | undefined {
+): Promise<string | undefined> {
   const provider = providerId.toLowerCase();
-  if (provider === "claude") return permissionMode === "full" ? "bypassPermissions" : permissionMode === "auto" ? "auto" : "acceptEdits";
+  if (provider === "claude") return CLAUDE_MODE_IDS[permissionMode];
   if (provider === "codex") return permissionMode === "full" ? "full-access" : "auto";
   if (provider === "command-code" && permissionMode === "full") return "bypass";
-  if (permissionMode === "full") throw new Error(`Full permission mode is not supported for provider "${providerId}".`);
-  // Other providers expose their own mode IDs. Let the provider choose its
-  // default instead of sending an unsupported or overly permissive mode.
-  return undefined;
+  // Other providers, including custom ones that extend claude (a Z.AI entry),
+  // expose their own mode IDs: use the one the provider lists.
+  const modes = await listProviderModes(paseo, providerId);
+  if (permissionMode === "full") {
+    const unattended = modes.find((mode) => mode.isUnattended);
+    if (unattended) return unattended.id;
+    throw new Error(`Full permission mode is not supported for provider "${providerId}".`);
+  }
+  const wanted = CLAUDE_MODE_IDS[permissionMode];
+  // Without a matching mode, let the provider choose its default instead of
+  // sending an unsupported or overly permissive mode.
+  return modes.some((mode) => mode.id === wanted) ? wanted : undefined;
 }
 
 export function mapAgentStatusToLiveStatus(
@@ -1691,7 +1723,7 @@ export function createDomainHandlers(
             Date.now(),
           );
       const preset = quotaChoice.preset;
-      const modeId = mapPermissionModeToModeId(preset.providerId, preset.permissionMode);
+      const modeId = await mapPermissionModeToModeId(paseo, preset.providerId, preset.permissionMode);
 
       const comments = store.tasks.listComments(task.id);
       const recentComments = comments.slice(-RECENT_COMMENT_LIMIT);
