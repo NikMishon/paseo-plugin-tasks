@@ -237,7 +237,15 @@ describe("paseo-plugin-tasks", () => {
         })),
       },
     };
-    await domain.delegate({ taskId: task.task.id, presetId: codex.id }, paseo as never);
+    // Keep the host's real ZeroSub files out of the test.
+    const previousHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = tempDir;
+    try {
+      await domain.delegate({ taskId: task.task.id, presetId: codex.id }, paseo as never);
+    } finally {
+      if (previousHome === undefined) delete process.env.PASEO_HOME;
+      else process.env.PASEO_HOME = previousHome;
+    }
     expect(createdAgents[0]?.config).toMatchObject({ provider: "claude/claude-opus-5-5" });
     const comments = store.tasks.listComments(task.task.id).map((c) => c.body);
     expect(comments).toContain("Dispatched to Claude dev · Codex dev (codex) out of quota, used fallback");

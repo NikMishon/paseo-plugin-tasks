@@ -31,6 +31,7 @@ import {
   describeQuotaChoice,
   type ProviderUsageEntry,
 } from "./provider-quota";
+import { mergeUsage, readZerosubUsage } from "./zerosub-usage";
 import {
   AttachmentReferencedError,
   deleteAttachmentById,
@@ -914,7 +915,7 @@ function releaseCheckInHeartbeats(
 // Paseo's per-account provider usage. The method exists in the daemon's client
 // but not in the 0.11.2 typings this plugin builds against. Any failure means
 // "unknown", so delegation never fails because usage could not be read.
-async function readProviderUsage(paseo: PaseoApi): Promise<ProviderUsageEntry[] | null> {
+async function readPaseoUsage(paseo: PaseoApi): Promise<ProviderUsageEntry[] | null> {
   const providers = (paseo.providers as unknown as {
     listUsage?: () => Promise<{ providers?: ProviderUsageEntry[] | null }>;
   });
@@ -924,6 +925,13 @@ async function readProviderUsage(paseo: PaseoApi): Promise<ProviderUsageEntry[] 
   } catch {
     return null;
   }
+}
+
+// Paseo reports one account per provider (the CLI's own login); ZeroSub, when
+// installed, knows every signed-in account of the providers it manages.
+async function readProviderUsage(paseo: PaseoApi): Promise<ProviderUsageEntry[] | null> {
+  const [fromPaseo, fromZerosub] = await Promise.all([readPaseoUsage(paseo), readZerosubUsage()]);
+  return mergeUsage(fromPaseo, fromZerosub);
 }
 
 export function createDomainHandlers(
