@@ -256,6 +256,8 @@ const MIGRATIONS = [
   `,
   `
     ALTER TABLE presets ADD COLUMN fallback_preset_ids TEXT;
+  `,
+  `
     ALTER TABLE presets ADD COLUMN quota_source_id TEXT;
   `,
 ] as const;
