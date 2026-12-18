@@ -254,6 +254,9 @@ const MIGRATIONS = [
     ALTER TABLE projects ADD COLUMN auto_start_preset_id TEXT;
     ALTER TABLE tasks ADD COLUMN nudged_at TEXT;
   `,
+  `
+    ALTER TABLE presets ADD COLUMN fallback_preset_ids TEXT;
+  `,
 ] as const;
 
 export function initializeTasksSchema(db: PluginDatabase): void {

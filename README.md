@@ -42,6 +42,8 @@ A preset bundles a provider and model, a thinking level, an optional fast servic
 | Service tier | normal or fast, when the provider supports it |
 | Check-in | off, or a cron schedule (every hour, weekdays at 9:00, every day at 9:00, or any five-field cron from the CLI) |
 
+A preset can list **fallback presets** (Manage → Presets → "Out of quota →", or `paseo-tasks preset update "<name>" --fallback "A, B"`). When a new agent is dispatched, Tasks reads Paseo's per-account provider usage and takes the first preset in the chain whose provider still has quota: a provider counts as out only when every signed-in account (for example several ZeroSub accounts) has a full 5-hour, weekly, or model window. A provider without a usage source counts as having room, and when the whole chain is out the original preset runs. The dispatch comment names the presets that were passed over.
+
 A preset with a check-in gives each agent it starts a Paseo heartbeat on that schedule, in the daemon host's time zone, asking it to follow the Check-ins section of its instructions. The heartbeat is removed when the task is done or canceled, or the session is detached, closed, or archived.
 
 Dispatching builds a seed prompt containing the task, its description, sub-tasks, attachments, recent comments, the preset's own instructions, and anything you type in the dispatch box. The new agent session is attached to the task automatically.
@@ -73,7 +75,7 @@ update <key-or-id>                    Change status, priority, title, descriptio
 move <key-or-id>                      Move a task and its sub-tasks to another project
 comment <key-or-id>                   Add a Markdown comment (--body or --body-file, optional --notify)
 attachment add|get|list|remove        Manage task and comment attachments
-preset list|show|create|update|delete Manage reusable agent execution presets (--check-in "<cron>", off clears)
+preset list|show|create|update|delete Manage reusable agent execution presets (--check-in "<cron>", off clears; --fallback "A, B" presets used when the provider is out of quota, off clears)
 delegate <key>                        Start and attach a new agent from a preset
 attach <key-or-id>                    Attach an agent session (--thread or $PASEO_AGENT_ID)
 detach <key-or-id>                    Detach an agent session

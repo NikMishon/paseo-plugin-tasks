@@ -127,6 +127,8 @@ export interface Preset {
   baseBranch: string | null;
   machineId: string | null;
   checkIn: string | null;
+  /** Presets tried in order when this preset's provider is out of quota. */
+  fallbackPresetIds: string[];
   instructions: string;
   builtin: boolean;
   createdAt: string;
@@ -278,6 +280,7 @@ export interface CreatePresetInput {
   baseBranch: string | null;
   machineId: string | null;
   checkIn?: string | null;
+  fallbackPresetIds?: string[];
   instructions: string;
   builtin?: boolean;
 }
@@ -293,6 +296,7 @@ export interface UpdatePresetInput {
   baseBranch?: string | null;
   machineId?: string | null;
   checkIn?: string | null;
+  fallbackPresetIds?: string[];
   instructions?: string;
   builtin?: boolean;
 }

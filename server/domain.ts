@@ -27,6 +27,11 @@ import type {
 } from "../shared/contract";
 import { findPlaybookStage, readPlaybookRuns } from "./playbook-runs";
 import {
+  choosePresetByQuota,
+  describeQuotaChoice,
+  type ProviderUsageEntry,
+} from "./provider-quota";
+import {
   AttachmentReferencedError,
   deleteAttachmentById,
   readAttachmentContent,
@@ -906,6 +911,21 @@ function releaseCheckInHeartbeats(
   return Promise.all(pending).then(() => undefined);
 }
 
+// Paseo's per-account provider usage. The method exists in the daemon's client
+// but not in the 0.11.2 typings this plugin builds against. Any failure means
+// "unknown", so delegation never fails because usage could not be read.
+async function readProviderUsage(paseo: PaseoApi): Promise<ProviderUsageEntry[] | null> {
+  const providers = (paseo.providers as unknown as {
+    listUsage?: () => Promise<{ providers?: ProviderUsageEntry[] | null }>;
+  });
+  if (typeof providers.listUsage !== "function") return null;
+  try {
+    return (await providers.listUsage()).providers ?? null;
+  } catch {
+    return null;
+  }
+}
+
 export function createDomainHandlers(
   store: TasksApiStore,
   getPaseo: () => PaseoApi | null,
@@ -1650,8 +1670,19 @@ export function createDomainHandlers(
       if (!task) throw new Error(`Task not found: ${input.taskId}`);
       const project = store.tasks.getProject(task.projectId);
       if (!project) throw new Error(`Project not found: ${task.projectId}`);
-      const preset = store.tasks.getPreset(input.presetId);
-      if (!preset) throw new Error(`Preset not found: ${input.presetId}`);
+      const requested = store.tasks.getPreset(input.presetId);
+      if (!requested) throw new Error(`Preset not found: ${input.presetId}`);
+      // A session that already exists keeps its provider; a new agent goes to
+      // the first preset in the fallback chain whose provider has quota left.
+      const quotaChoice = input.threadId
+        ? { preset: requested, skipped: [] }
+        : choosePresetByQuota(
+            requested,
+            (id) => store.tasks.getPreset(id),
+            requested.fallbackPresetIds.length > 0 ? await readProviderUsage(paseo) : null,
+            Date.now(),
+          );
+      const preset = quotaChoice.preset;
       const modeId = mapPermissionModeToModeId(preset.providerId, preset.permissionMode);
 
       const comments = store.tasks.listComments(task.id);
@@ -1780,7 +1811,7 @@ export function createDomainHandlers(
           authorName: SYSTEM_AUTHOR_NAME,
           presetName: preset.name,
           threadId: agent.id,
-          body: `Dispatched to ${preset.name}`,
+          body: `Dispatched to ${preset.name}${describeQuotaChoice(quotaChoice)}`,
         });
         return thread;
       });
@@ -2004,6 +2035,7 @@ export function createDomainHandlers(
       baseBranch?: string | null;
       machineId?: string | null;
       checkIn?: string | null;
+      fallbackPresetIds?: string[];
       instructions?: string;
     }) {
       const preset = store.tasks.createPreset({
@@ -2017,6 +2049,7 @@ export function createDomainHandlers(
         baseBranch: input.baseBranch ?? null,
         machineId: input.machineId ?? null,
         checkIn: input.checkIn ?? null,
+        fallbackPresetIds: input.fallbackPresetIds ?? [],
         instructions: input.instructions ?? "",
         builtin: false,
       });
@@ -2034,6 +2067,7 @@ export function createDomainHandlers(
       baseBranch?: string | null;
       machineId?: string | null;
       checkIn?: string | null;
+      fallbackPresetIds?: string[];
       instructions?: string;
     }) {
       const { presetId, ...changes } = input;

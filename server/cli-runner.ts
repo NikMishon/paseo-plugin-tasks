@@ -249,6 +249,24 @@ function checkInFlag(parsed: ParsedArgs): string | null | undefined {
   return value.trim().toLowerCase() === "off" ? null : value;
 }
 
+// --fallback "A, B" lists presets (names or IDs) tried in order when the
+// preset's provider is out of quota; "off" or "" clears the list.
+function fallbackFlag(parsed: ParsedArgs, presets: readonly Preset[]): string[] | undefined {
+  const value = getFlag(parsed, "fallback");
+  if (value === undefined) return undefined;
+  if (value.trim() === "" || value.trim().toLowerCase() === "off") return [];
+  return value
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+    .map((part) => resolvePreset(presets, part).id);
+}
+
+function presetNames(presets: readonly Preset[], ids: readonly string[]): string {
+  const names = ids.map((id) => presets.find((p) => p.id === id)?.name ?? id);
+  return names.length > 0 ? names.join(" → ") : "-";
+}
+
 const HELP_TEXT = `Usage: paseo-tasks <command> [options]
 
 Commands:
@@ -264,7 +282,7 @@ Commands:
   move <key-or-id>                    Move a task and its subtasks to --project
   comment <key-or-id>                 Add a Markdown comment (--body or --body-file, optional --notify)
   attachment add|get|list|remove      Manage task or comment file attachments
-  preset list|show|create|update|delete Manage reusable agent execution presets (--check-in "<cron>", off clears)
+  preset list|show|create|update|delete Manage reusable agent execution presets (--check-in "<cron>", off clears; --fallback "A, B" presets used when the provider is out of quota, off clears)
   delegate <key>                      Start and attach a new Paseo agent using --preset (--session <id> hands it to an existing session)
   attach <key-or-id>                  Attach an agent session (--thread or $PASEO_AGENT_ID) to a task
   detach <key-or-id>                  Detach an agent session from a task
@@ -1471,6 +1489,7 @@ export async function runTasksCli(
                 "PERMISSION",
                 "ENVIRONMENT",
                 "BASE BRANCH",
+                "FALLBACK",
                 "ID",
               ],
               presets.map((p) => [
@@ -1483,6 +1502,7 @@ export async function runTasksCli(
                   ? "worktree"
                   : "project-default",
                 p.baseBranch ?? "-",
+                presetNames(presets, p.fallbackPresetIds),
                 p.id,
               ]),
               "No presets.",
@@ -1498,7 +1518,8 @@ export async function runTasksCli(
           code: "missing_required",
         });
       }
-      const preset = resolvePreset(domain.listPresets().presets, target);
+      const allPresets = domain.listPresets().presets;
+      const preset = resolvePreset(allPresets, target);
       return {
         exitCode: 0,
         stdout: wantJson
@@ -1519,6 +1540,7 @@ export async function runTasksCli(
               ...(preset.checkIn
                 ? [["Check-in", preset.checkIn] as [string, string]]
                 : []),
+              ["Fallback", presetNames(allPresets, preset.fallbackPresetIds)],
               ["Instructions", preset.instructions || "-"],
               ["ID", preset.id],
             ]),
@@ -1559,6 +1581,7 @@ export async function runTasksCli(
         baseBranch: getFlag(parsed, "base-branch") ?? null,
         machineId: null,
         checkIn: checkInFlag(parsed) ?? null,
+        fallbackPresetIds: fallbackFlag(parsed, domain.listPresets().presets) ?? [],
         instructions: getFlag(parsed, "instructions") ?? "",
       });
       return {
@@ -1576,7 +1599,8 @@ export async function runTasksCli(
           code: "missing_required",
         });
       }
-      const preset = resolvePreset(domain.listPresets().presets, target);
+      const allPresets = domain.listPresets().presets;
+      const preset = resolvePreset(allPresets, target);
       const permission = getFlag(parsed, "permission");
       if (permission !== undefined && !PRESET_PERMISSION_MODES.includes(permission as PresetPermissionMode)) {
         throw new TasksCliError(`invalid --permission "${permission}"; expected one of ${PRESET_PERMISSION_MODES.join(", ")}`);
@@ -1600,6 +1624,7 @@ export async function runTasksCli(
         environmentKind,
         baseBranch: getFlag(parsed, "base-branch"),
         checkIn: checkInFlag(parsed),
+        fallbackPresetIds: fallbackFlag(parsed, allPresets),
         instructions: getFlag(parsed, "instructions"),
       });
       return {

@@ -173,6 +173,7 @@ interface PresetRow {
   base_branch: string | null;
   machine_id: string | null;
   check_in: string | null;
+  fallback_preset_ids: string | null;
   instructions: string;
   builtin: number;
   created_at: string;
@@ -543,10 +544,23 @@ function presetFromRow(row: PresetRow): Preset {
     baseBranch: row.base_branch,
     machineId: row.machine_id,
     checkIn: row.check_in,
+    fallbackPresetIds: parseFallbackPresetIds(row.fallback_preset_ids),
     instructions: row.instructions,
     builtin: row.builtin === 1,
     createdAt: row.created_at,
   };
+}
+
+function parseFallbackPresetIds(raw: string | null): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((id): id is string => typeof id === "string" && id.length > 0)
+      : [];
+  } catch {
+    return [];
+  }
 }
 
 function validatePresetEnvironment(input: {
@@ -2116,9 +2130,27 @@ export function createTasksStore(db: PluginDatabase) {
     return preset;
   }
 
+  function validateFallbackPresetIds(presetId: string | null, ids: string[]): string[] {
+    const seen = new Set<string>();
+    for (const fallbackId of ids) {
+      if (fallbackId === presetId) throw new Error("A preset cannot fall back to itself.");
+      if (seen.has(fallbackId)) throw new Error(`Fallback preset listed twice: ${fallbackId}`);
+      if (!getPresetRow.get(fallbackId)) throw new Error(`Fallback preset not found: ${fallbackId}`);
+      seen.add(fallbackId);
+    }
+    return [...seen];
+  }
+
+  function writeFallbackPresetIds(presetId: string, ids: string[]): void {
+    db.prepare<[string | null, string]>(
+      "UPDATE presets SET fallback_preset_ids = ? WHERE id = ?",
+    ).run(ids.length > 0 ? JSON.stringify(ids) : null, presetId);
+  }
+
   function createPreset(input: CreatePresetInput): Preset {
     const id = createUlid();
     const environment = validatePresetEnvironment(input);
+    const fallbackPresetIds = validateFallbackPresetIds(null, input.fallbackPresetIds ?? []);
     db.prepare<
       [
         string,
@@ -2161,6 +2193,7 @@ export function createTasksStore(db: PluginDatabase) {
       input.builtin ? 1 : 0,
       nowIso(),
     );
+    if (fallbackPresetIds.length > 0) writeFallbackPresetIds(id, fallbackPresetIds);
     return requirePreset(id);
   }
 
@@ -2182,6 +2215,10 @@ export function createTasksStore(db: PluginDatabase) {
       machineId:
         input.machineId === undefined ? current.machineId : input.machineId,
     });
+    const fallbackPresetIds =
+      input.fallbackPresetIds === undefined
+        ? undefined
+        : validateFallbackPresetIds(id, input.fallbackPresetIds);
     db.prepare<
       [
         string,
@@ -2231,14 +2268,19 @@ export function createTasksStore(db: PluginDatabase) {
       (input.builtin ?? current.builtin) ? 1 : 0,
       id,
     );
+    if (fallbackPresetIds !== undefined) writeFallbackPresetIds(id, fallbackPresetIds);
     return requirePreset(id);
   }
 
   function deletePreset(id: string): boolean {
-    return (
-      db.prepare<[string]>("DELETE FROM presets WHERE id = ?").run(id).changes >
-      0
-    );
+    return db.transaction(() => {
+      for (const preset of listPresets()) {
+        if (preset.fallbackPresetIds.includes(id)) {
+          writeFallbackPresetIds(preset.id, preset.fallbackPresetIds.filter((fallbackId) => fallbackId !== id));
+        }
+      }
+      return db.prepare<[string]>("DELETE FROM presets WHERE id = ?").run(id).changes > 0;
+    })();
   }
 
   return {

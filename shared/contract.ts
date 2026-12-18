@@ -185,6 +185,7 @@ export const presetSchema = z
     baseBranch: nullablePresetTargetSchema,
     machineId: nullablePresetTargetSchema,
     checkIn: z.string().nullable(),
+    fallbackPresetIds: z.array(idSchema),
     instructions: z.string(),
     builtin: z.boolean(),
     createdAt: z.string(),
@@ -323,6 +324,7 @@ export const updatePresetInputSchema = z
     baseBranch: nullablePresetTargetSchema.optional(),
     machineId: nullablePresetTargetSchema.optional(),
     checkIn: nonBlankStringSchema.nullable().optional(),
+    fallbackPresetIds: z.array(idSchema).optional(),
     instructions: z.string().optional(),
   })
   .strict()
@@ -338,6 +340,7 @@ export const updatePresetInputSchema = z
       input.baseBranch !== undefined ||
       input.machineId !== undefined ||
       input.checkIn !== undefined ||
+      input.fallbackPresetIds !== undefined ||
       input.instructions !== undefined,
     { message: "at least one preset field must be updated" },
   )
@@ -915,6 +918,7 @@ export const createPresetRpc = defineRpc({
       baseBranch: nullablePresetTargetSchema.default(null),
       machineId: nullablePresetTargetSchema.default(null),
       checkIn: nonBlankStringSchema.nullable().default(null),
+      fallbackPresetIds: z.array(idSchema).default([]),
       instructions: z.string().default(""),
     })
     .strict()

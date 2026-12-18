@@ -37,10 +37,72 @@ import {
   listPresetsRpc,
   listProjectsRpc,
   listProviderCatalogRpc,
+  updatePresetRpc,
   updateProjectRpc,
+  type Preset,
   type Project,
 } from "../shared/contract";
 import { LabelPill, ProjectDot } from "./badges";
+
+// Presets a dispatch falls back to, in order, when the preset's provider is out
+// of quota. Tapping a preset adds it at the end of the list or removes it.
+function FallbackPicker({
+  theme,
+  presets,
+  selfId,
+  value,
+  onChange,
+}: {
+  theme: PluginTheme;
+  presets: readonly Preset[];
+  selfId: string | null;
+  value: readonly string[];
+  onChange: (next: string[]) => void;
+}) {
+  const others = presets.filter((preset) => preset.id !== selfId);
+  if (others.length === 0) return null;
+  return (
+    <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 6 }}>
+      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+        Out of quota →
+      </Text>
+      {others.map((preset) => {
+        const position = value.indexOf(preset.id);
+        const selected = position >= 0;
+        return (
+          <Pressable
+            key={preset.id}
+            accessibilityRole="button"
+            accessibilityState={{ selected }}
+            onPress={() =>
+              onChange(
+                selected
+                  ? value.filter((id) => id !== preset.id)
+                  : [...value, preset.id],
+              )
+            }
+            style={{
+              paddingHorizontal: 8,
+              paddingVertical: 4,
+              borderRadius: 6,
+              backgroundColor: selected ? theme.colors.accent : theme.colors.surface1,
+            }}
+          >
+            <Text
+              style={{
+                color: selected ? theme.colors.accentForeground : theme.colors.foreground,
+                fontSize: 11,
+              }}
+            >
+              {selected ? `${position + 1}. ` : ""}
+              {preset.name} ({preset.providerId})
+            </Text>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+}
 
 const CHECK_IN_OPTIONS = [
   [null, "Off"],
@@ -469,6 +531,7 @@ export function ManageModal({
   const listPresets = useRpc(listPresetsRpc);
   const createPreset = useRpc(createPresetRpc);
   const deletePreset = useRpc(deletePresetRpc);
+  const updatePreset = useRpc(updatePresetRpc);
   const listProviderCatalog = useRpc(listProviderCatalogRpc);
 
   const projectsQuery = useQuery({
@@ -543,6 +606,7 @@ export function ManageModal({
     useState<PresetEnvironmentKind>("new-worktree");
   const [presetBaseBranch, setPresetBaseBranch] = useState("");
   const [presetCheckIn, setPresetCheckIn] = useState<string | null>(null);
+  const [presetFallbacks, setPresetFallbacks] = useState<string[]>([]);
   const [presetInstructions, setPresetInstructions] = useState("");
 
   const invalidateAll = () => {
@@ -629,6 +693,15 @@ export function ManageModal({
     }
   }
 
+  async function handleSetFallbacks(preset: Preset, fallbackPresetIds: string[]) {
+    try {
+      await updatePreset({ presetId: preset.id, fallbackPresetIds });
+      invalidateAll();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    }
+  }
+
   async function handleCreatePreset() {
     if (!presetName.trim() || !presetProvider.trim() || !presetModel.trim()) {
       toast.error("Preset name, provider, and model are required");
@@ -649,10 +722,12 @@ export function ManageModal({
             : null,
         machineId: null,
         checkIn: presetCheckIn,
+        fallbackPresetIds: presetFallbacks,
         instructions: presetInstructions,
       });
       setPresetName("");
       setPresetInstructions("");
+      setPresetFallbacks([]);
       invalidateAll();
       toast.show(`Created preset ${res.preset.name}`, { variant: "success" });
     } catch (error) {
@@ -1467,6 +1542,13 @@ export function ManageModal({
                         }`
                       : ""}
                   </Text>
+                  <FallbackPicker
+                    theme={theme}
+                    presets={presets}
+                    selfId={preset.id}
+                    value={preset.fallbackPresetIds}
+                    onChange={(next) => void handleSetFallbacks(preset, next)}
+                  />
                   {preset.instructions ? (
                     <Text
                       numberOfLines={2}
@@ -1733,6 +1815,14 @@ export function ManageModal({
                     </Pressable>
                   ))}
                 </View>
+
+                <FallbackPicker
+                  theme={theme}
+                  presets={presets}
+                  selfId={null}
+                  value={presetFallbacks}
+                  onChange={setPresetFallbacks}
+                />
 
                 <TextInput
                   value={presetInstructions}
