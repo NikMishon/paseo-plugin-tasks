@@ -42,6 +42,9 @@ function windowIsFull(window: ProviderUsageWindow, now: number): boolean {
   return false;
 }
 
+// `providerId` is a usage source ID: the provider's own ID for built-in sources
+// (claude, codex), or a plugin's source (glm-usage reports "glm" for a Z.AI
+// provider), which a preset names in quotaSourceId.
 // A provider is exhausted when it has at least one readable account and every
 // readable account has a full window that applies to the model. Accounts whose
 // usage cannot be read (signed out, expired login) do not count either way.
@@ -85,7 +88,8 @@ export function choosePresetByQuota(
   ];
   const skipped: Preset[] = [];
   for (const preset of chain) {
-    if (providerQuota(usage, preset.providerId, preset.modelId, now) !== "exhausted") {
+    const source = preset.quotaSourceId ?? preset.providerId;
+    if (providerQuota(usage, source, preset.modelId, now) !== "exhausted") {
       return { preset, skipped };
     }
     skipped.push(preset);

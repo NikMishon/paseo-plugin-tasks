@@ -174,6 +174,7 @@ interface PresetRow {
   machine_id: string | null;
   check_in: string | null;
   fallback_preset_ids: string | null;
+  quota_source_id: string | null;
   instructions: string;
   builtin: number;
   created_at: string;
@@ -545,6 +546,7 @@ function presetFromRow(row: PresetRow): Preset {
     machineId: row.machine_id,
     checkIn: row.check_in,
     fallbackPresetIds: parseFallbackPresetIds(row.fallback_preset_ids),
+    quotaSourceId: row.quota_source_id,
     instructions: row.instructions,
     builtin: row.builtin === 1,
     createdAt: row.created_at,
@@ -2141,6 +2143,13 @@ export function createTasksStore(db: PluginDatabase) {
     return [...seen];
   }
 
+  function writeQuotaSourceId(presetId: string, quotaSourceId: string | null): void {
+    const value = quotaSourceId?.trim() || null;
+    db.prepare<[string | null, string]>(
+      "UPDATE presets SET quota_source_id = ? WHERE id = ?",
+    ).run(value, presetId);
+  }
+
   function writeFallbackPresetIds(presetId: string, ids: string[]): void {
     db.prepare<[string | null, string]>(
       "UPDATE presets SET fallback_preset_ids = ? WHERE id = ?",
@@ -2194,6 +2203,7 @@ export function createTasksStore(db: PluginDatabase) {
       nowIso(),
     );
     if (fallbackPresetIds.length > 0) writeFallbackPresetIds(id, fallbackPresetIds);
+    if (input.quotaSourceId) writeQuotaSourceId(id, input.quotaSourceId);
     return requirePreset(id);
   }
 
@@ -2269,6 +2279,7 @@ export function createTasksStore(db: PluginDatabase) {
       id,
     );
     if (fallbackPresetIds !== undefined) writeFallbackPresetIds(id, fallbackPresetIds);
+    if (input.quotaSourceId !== undefined) writeQuotaSourceId(id, input.quotaSourceId);
     return requirePreset(id);
   }
 

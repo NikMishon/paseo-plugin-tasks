@@ -262,6 +262,14 @@ function fallbackFlag(parsed: ParsedArgs, presets: readonly Preset[]): string[] 
     .map((part) => resolvePreset(presets, part).id);
 }
 
+// --quota-source glm names the usage source whose quota stands for the
+// preset's provider; "off" or "" goes back to the provider's own ID.
+function quotaSourceFlag(parsed: ParsedArgs): string | null | undefined {
+  const value = getFlag(parsed, "quota-source");
+  if (value === undefined) return undefined;
+  return value.trim() === "" || value.trim().toLowerCase() === "off" ? null : value.trim();
+}
+
 function presetNames(presets: readonly Preset[], ids: readonly string[]): string {
   const names = ids.map((id) => presets.find((p) => p.id === id)?.name ?? id);
   return names.length > 0 ? names.join(" → ") : "-";
@@ -282,7 +290,7 @@ Commands:
   move <key-or-id>                    Move a task and its subtasks to --project
   comment <key-or-id>                 Add a Markdown comment (--body or --body-file, optional --notify)
   attachment add|get|list|remove      Manage task or comment file attachments
-  preset list|show|create|update|delete Manage reusable agent execution presets (--check-in "<cron>", off clears; --fallback "A, B" presets used when the provider is out of quota, off clears)
+  preset list|show|create|update|delete Manage reusable agent execution presets (--check-in "<cron>", off clears; --fallback "A, B" presets used when the provider is out of quota, off clears; --quota-source <usage source> when it differs from the provider ID)
   delegate <key>                      Start and attach a new Paseo agent using --preset (--session <id> hands it to an existing session)
   attach <key-or-id>                  Attach an agent session (--thread or $PASEO_AGENT_ID) to a task
   detach <key-or-id>                  Detach an agent session from a task
@@ -1541,6 +1549,7 @@ export async function runTasksCli(
                 ? [["Check-in", preset.checkIn] as [string, string]]
                 : []),
               ["Fallback", presetNames(allPresets, preset.fallbackPresetIds)],
+              ["Quota source", preset.quotaSourceId ?? `${preset.providerId} (provider)`],
               ["Instructions", preset.instructions || "-"],
               ["ID", preset.id],
             ]),
@@ -1582,6 +1591,7 @@ export async function runTasksCli(
         machineId: null,
         checkIn: checkInFlag(parsed) ?? null,
         fallbackPresetIds: fallbackFlag(parsed, domain.listPresets().presets) ?? [],
+        quotaSourceId: quotaSourceFlag(parsed) ?? null,
         instructions: getFlag(parsed, "instructions") ?? "",
       });
       return {
@@ -1625,6 +1635,7 @@ export async function runTasksCli(
         baseBranch: getFlag(parsed, "base-branch"),
         checkIn: checkInFlag(parsed),
         fallbackPresetIds: fallbackFlag(parsed, allPresets),
+        quotaSourceId: quotaSourceFlag(parsed),
         instructions: getFlag(parsed, "instructions"),
       });
       return {

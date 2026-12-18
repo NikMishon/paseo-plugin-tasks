@@ -129,6 +129,8 @@ export interface Preset {
   checkIn: string | null;
   /** Presets tried in order when this preset's provider is out of quota. */
   fallbackPresetIds: string[];
+  /** Usage source whose quota stands for this preset's provider; null means the provider ID. */
+  quotaSourceId: string | null;
   instructions: string;
   builtin: boolean;
   createdAt: string;
@@ -281,6 +283,7 @@ export interface CreatePresetInput {
   machineId: string | null;
   checkIn?: string | null;
   fallbackPresetIds?: string[];
+  quotaSourceId?: string | null;
   instructions: string;
   builtin?: boolean;
 }
@@ -297,6 +300,7 @@ export interface UpdatePresetInput {
   machineId?: string | null;
   checkIn?: string | null;
   fallbackPresetIds?: string[];
+  quotaSourceId?: string | null;
   instructions?: string;
   builtin?: boolean;
 }

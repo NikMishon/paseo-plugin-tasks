@@ -607,6 +607,7 @@ export function ManageModal({
   const [presetBaseBranch, setPresetBaseBranch] = useState("");
   const [presetCheckIn, setPresetCheckIn] = useState<string | null>(null);
   const [presetFallbacks, setPresetFallbacks] = useState<string[]>([]);
+  const [presetQuotaSource, setPresetQuotaSource] = useState("");
   const [presetInstructions, setPresetInstructions] = useState("");
 
   const invalidateAll = () => {
@@ -723,11 +724,13 @@ export function ManageModal({
         machineId: null,
         checkIn: presetCheckIn,
         fallbackPresetIds: presetFallbacks,
+        quotaSourceId: presetQuotaSource.trim() || null,
         instructions: presetInstructions,
       });
       setPresetName("");
       setPresetInstructions("");
       setPresetFallbacks([]);
+      setPresetQuotaSource("");
       invalidateAll();
       toast.show(`Created preset ${res.preset.name}`, { variant: "success" });
     } catch (error) {
@@ -1534,6 +1537,7 @@ export function ManageModal({
                     {preset.environmentKind === "new-worktree"
                       ? `worktree${preset.baseBranch ? ` (${preset.baseBranch})` : ""}`
                       : "project-default"}
+                    {preset.quotaSourceId ? ` · quota: ${preset.quotaSourceId}` : ""}
                     {preset.checkIn
                       ? ` · check-in: ${
                           CHECK_IN_OPTIONS.find(
@@ -1822,6 +1826,21 @@ export function ManageModal({
                   selfId={null}
                   value={presetFallbacks}
                   onChange={setPresetFallbacks}
+                />
+
+                <TextInput
+                  value={presetQuotaSource}
+                  onChangeText={setPresetQuotaSource}
+                  placeholder="Quota source, if not the provider (e.g. glm)"
+                  placeholderTextColor={theme.colors.foregroundMuted}
+                  style={{
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    borderRadius: 8,
+                    backgroundColor: theme.colors.surface2,
+                    color: theme.colors.foreground,
+                    fontSize: 12,
+                  }}
                 />
 
                 <TextInput

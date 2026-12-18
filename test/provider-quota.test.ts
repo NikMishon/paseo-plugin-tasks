@@ -12,11 +12,11 @@ function account(providerId: string, windows: ProviderUsageEntry["windows"], sta
 const full = { id: "five_hour", summary: true, remainingPct: 0, resetsAt: LATER };
 const room = { id: "five_hour", summary: true, remainingPct: 80, resetsAt: LATER };
 
-function preset(id: string, providerId: string, modelId: string, fallbackPresetIds: string[] = []): Preset {
+function preset(id: string, providerId: string, modelId: string, fallbackPresetIds: string[] = [], quotaSourceId: string | null = null): Preset {
   return {
     id, name: id, providerId, modelId, reasoningLevel: "high", serviceTier: null,
     permissionMode: "auto", environmentKind: "project-default", baseBranch: null, machineId: null,
-    checkIn: null, fallbackPresetIds, instructions: "", builtin: false, createdAt: "",
+    checkIn: null, fallbackPresetIds, quotaSourceId, instructions: "", builtin: false, createdAt: "",
   };
 }
 
@@ -60,6 +60,16 @@ describe("choosePresetByQuota", () => {
     expect(choice.skipped.map((p) => p.id)).toEqual(["dev-codex"]);
     const toGlm = choosePresetByQuota(codex, get, [account("codex", [full]), account("claude", [full]), account("claude", [full])], NOW);
     expect(toGlm.preset.id).toBe("dev-glm");
+  });
+
+  it("reads a preset's quota from its named usage source", () => {
+    const glmSourced = preset("dev-glm", "zai", "glm-5.4", [], "glm");
+    const chain = preset("dev-codex", "codex", "gpt", ["dev-glm", "dev-claude"]);
+    const lookup = new Map([chain, glmSourced, preset("dev-claude", "claude", "claude-opus-5-5")].map((p) => [p.id, p]));
+    const usage = [account("codex", [full]), account("glm", [full]), account("claude", [room])];
+    const choice = choosePresetByQuota(chain, (id) => lookup.get(id), usage, NOW);
+    expect(choice.preset.id).toBe("dev-claude");
+    expect(choice.skipped.map((p) => p.id)).toEqual(["dev-codex", "dev-glm"]);
   });
 
   it("runs the primary when the whole chain is out and skips deleted fallbacks", () => {

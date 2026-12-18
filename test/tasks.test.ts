@@ -258,6 +258,10 @@ describe("paseo-plugin-tasks", () => {
     expect(shown.stdout).toContain("Claude dev");
     await runTasksCli(["preset", "update", "Codex dev", "--fallback", "off"], store, domain);
     expect(domain.listPresets().presets.find((p) => p.id === codex.id)?.fallbackPresetIds).toEqual([]);
+    await runTasksCli(["preset", "update", "Claude dev", "--quota-source", "glm"], store, domain);
+    expect(domain.listPresets().presets.find((p) => p.id === claude.id)?.quotaSourceId).toBe("glm");
+    await runTasksCli(["preset", "update", "Claude dev", "--quota-source", "off"], store, domain);
+    expect(domain.listPresets().presets.find((p) => p.id === claude.id)?.quotaSourceId).toBeNull();
   });
 
   it("sends command-code a supported mode and rejects unknown full-access modes before creating a workspace", async () => {

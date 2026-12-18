@@ -2036,6 +2036,7 @@ export function createDomainHandlers(
       machineId?: string | null;
       checkIn?: string | null;
       fallbackPresetIds?: string[];
+      quotaSourceId?: string | null;
       instructions?: string;
     }) {
       const preset = store.tasks.createPreset({
@@ -2050,6 +2051,7 @@ export function createDomainHandlers(
         machineId: input.machineId ?? null,
         checkIn: input.checkIn ?? null,
         fallbackPresetIds: input.fallbackPresetIds ?? [],
+        quotaSourceId: input.quotaSourceId ?? null,
         instructions: input.instructions ?? "",
         builtin: false,
       });
@@ -2068,6 +2070,7 @@ export function createDomainHandlers(
       machineId?: string | null;
       checkIn?: string | null;
       fallbackPresetIds?: string[];
+      quotaSourceId?: string | null;
       instructions?: string;
     }) {
       const { presetId, ...changes } = input;
