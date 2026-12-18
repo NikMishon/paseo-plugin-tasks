@@ -2156,7 +2156,12 @@ export function createTasksStore(db: PluginDatabase) {
     ).run(ids.length > 0 ? JSON.stringify(ids) : null, presetId);
   }
 
+  // The row and its fallback/quota columns are written together or not at all.
   function createPreset(input: CreatePresetInput): Preset {
+    return db.transaction(() => insertPreset(input))();
+  }
+
+  function insertPreset(input: CreatePresetInput): Preset {
     const id = createUlid();
     const environment = validatePresetEnvironment(input);
     const fallbackPresetIds = validateFallbackPresetIds(null, input.fallbackPresetIds ?? []);
@@ -2217,6 +2222,10 @@ export function createTasksStore(db: PluginDatabase) {
   }
 
   function updatePreset(id: string, input: UpdatePresetInput): Preset {
+    return db.transaction(() => writePreset(id, input))();
+  }
+
+  function writePreset(id: string, input: UpdatePresetInput): Preset {
     const current = requirePreset(id);
     const environment = validatePresetEnvironment({
       environmentKind: input.environmentKind ?? current.environmentKind,
