@@ -7,6 +7,8 @@ Paseo plugin tracks that branch.
 ## What the fork adds
 
 - `server/provider-quota.ts`, `server/zerosub-usage.ts`: quota rules and ZeroSub account usage.
+- Fork tests live in their own files (`test/quota-fallback.test.ts`, `test/provider-quota.test.ts`,
+  `test/zerosub-usage.test.ts`, `test/fork-schema.test.ts`); upstream test files stay untouched.
 - Preset fields `fallbackPresetIds`, `quotaSourceId` (store, contract, CLI `--fallback`,
   `--quota-source`, Manage → Presets).
 - Permission modes for custom providers come from the provider's own mode list.

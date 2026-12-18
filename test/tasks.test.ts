@@ -217,61 +217,6 @@ describe("paseo-plugin-tasks", () => {
     expect(await domain.listUnattachedThreads({ projectId: unlinked.id }, paseo as never)).toEqual({ threads: [] });
   });
 
-  it("dispatches to the first fallback preset whose provider has quota left", async () => {
-    const project = domain.createProject({ name: "Quota", prefix: "QTA", color: "blue", linkedBbProjectId: "prj_demo123" }).project;
-    const task = domain.createTask({ projectId: project.id, title: "Fallback", status: "todo", priority: "medium" });
-    if (!task.ok) throw new Error("task creation failed");
-    const claude = domain.createPreset({ name: "Claude dev", providerId: "claude", modelId: "claude-opus-5-5", reasoningLevel: "high", permissionMode: "auto" }).preset;
-    const codex = domain.createPreset({ name: "Codex dev", providerId: "codex", modelId: "gpt-5.4", reasoningLevel: "high", permissionMode: "auto", fallbackPresetIds: [claude.id] }).preset;
-    const window = (remainingPct: number) => [{ id: "five_hour", summary: true, remainingPct, resetsAt: "2999-01-01T00:00:00Z" }];
-    const paseo = {
-      ...mockPaseo,
-      providers: {
-        ...mockPaseo.providers,
-        listUsage: vi.fn(async () => ({
-          providers: [
-            { providerId: "codex", status: "available", windows: window(0) },
-            { providerId: "claude", status: "available", windows: window(0) },
-            { providerId: "claude", status: "available", windows: window(70) },
-          ],
-        })),
-      },
-    };
-    // Keep the host's real ZeroSub files out of the test.
-    const previousHome = process.env.PASEO_HOME;
-    process.env.PASEO_HOME = tempDir;
-    try {
-      await domain.delegate({ taskId: task.task.id, presetId: codex.id }, paseo as never);
-    } finally {
-      if (previousHome === undefined) delete process.env.PASEO_HOME;
-      else process.env.PASEO_HOME = previousHome;
-    }
-    expect(createdAgents[0]?.config).toMatchObject({ provider: "claude/claude-opus-5-5" });
-    const comments = store.tasks.listComments(task.task.id).map((c) => c.body);
-    expect(comments).toContain("Dispatched to Claude dev · Codex dev (codex) out of quota, used fallback");
-
-    // Deleting a fallback preset removes it from every chain.
-    domain.deletePreset({ presetId: claude.id });
-    expect(domain.listPresets().presets.find((p) => p.id === codex.id)?.fallbackPresetIds).toEqual([]);
-    expect(() => domain.updatePreset({ presetId: codex.id, fallbackPresetIds: [codex.id] })).toThrow("cannot fall back to itself");
-  });
-
-  it("sets preset fallbacks from the CLI by name", async () => {
-    const claude = domain.createPreset({ name: "Claude dev", providerId: "claude", modelId: "claude-opus-5-5", reasoningLevel: "high", permissionMode: "auto" }).preset;
-    const codex = domain.createPreset({ name: "Codex dev", providerId: "codex", modelId: "gpt-5.4", reasoningLevel: "high", permissionMode: "auto" }).preset;
-    const set = await runTasksCli(["preset", "update", "Codex dev", "--fallback", "Claude dev"], store, domain);
-    expect(set.exitCode).toBe(0);
-    expect(domain.listPresets().presets.find((p) => p.id === codex.id)?.fallbackPresetIds).toEqual([claude.id]);
-    const shown = await runTasksCli(["preset", "show", "Codex dev"], store, domain);
-    expect(shown.stdout).toContain("Claude dev");
-    await runTasksCli(["preset", "update", "Codex dev", "--fallback", "off"], store, domain);
-    expect(domain.listPresets().presets.find((p) => p.id === codex.id)?.fallbackPresetIds).toEqual([]);
-    await runTasksCli(["preset", "update", "Claude dev", "--quota-source", "glm"], store, domain);
-    expect(domain.listPresets().presets.find((p) => p.id === claude.id)?.quotaSourceId).toBe("glm");
-    await runTasksCli(["preset", "update", "Claude dev", "--quota-source", "off"], store, domain);
-    expect(domain.listPresets().presets.find((p) => p.id === claude.id)?.quotaSourceId).toBeNull();
-  });
-
   it("sends command-code a supported mode and rejects unknown full-access modes before creating a workspace", async () => {
     const project = domain.createProject({ name: "Demo", prefix: "DEMO", color: "blue", linkedBbProjectId: "prj_demo123" }).project;
     const task = domain.createTask({ projectId: project.id, title: "Example", status: "todo", priority: "medium" });
@@ -283,23 +228,6 @@ describe("paseo-plugin-tasks", () => {
     domain.updatePreset({ presetId: preset.id, providerId: "unknown-provider" });
     await expect(domain.delegate({ taskId: task.task.id, presetId: preset.id })).rejects.toThrow("Full permission mode is not supported");
     expect(createdWorkspaces).toHaveLength(1);
-
-    // A custom provider that extends claude lists Claude's modes: full uses its unattended one.
-    const withModes = {
-      ...mockPaseo,
-      providers: {
-        ...mockPaseo.providers,
-        listModes: vi.fn(async () => ({
-          modes: [{ id: "auto" }, { id: "acceptEdits" }, { id: "bypassPermissions", isUnattended: true }],
-        })),
-      },
-    };
-    domain.updatePreset({ presetId: preset.id, providerId: "zai", modelId: "glm-5.4" });
-    await domain.delegate({ taskId: task.task.id, presetId: preset.id }, withModes as never);
-    expect(createdAgents.at(-1)?.config).toMatchObject({ provider: "zai/glm-5.4", modeId: "bypassPermissions" });
-    domain.updatePreset({ presetId: preset.id, permissionMode: "auto" });
-    await domain.delegate({ taskId: task.task.id, presetId: preset.id }, withModes as never);
-    expect(createdAgents.at(-1)?.config).toMatchObject({ modeId: "auto" });
   });
 
   it("connects the CLI and MCP bridge on their first delegation without a prior RPC", async () => {
