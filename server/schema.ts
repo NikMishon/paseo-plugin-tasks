@@ -254,13 +254,24 @@ const MIGRATIONS = [
     ALTER TABLE projects ADD COLUMN auto_start_preset_id TEXT;
     ALTER TABLE tasks ADD COLUMN nudged_at TEXT;
   `,
-  `
-    ALTER TABLE presets ADD COLUMN fallback_preset_ids TEXT;
-  `,
-  `
-    ALTER TABLE presets ADD COLUMN quota_source_id TEXT;
-  `,
 ] as const;
+
+// Columns this fork adds. They stay out of MIGRATIONS, whose versions are
+// positions in upstream's list: a fork migration there would take the
+// version of upstream's next one, and that one would never run here.
+const FORK_COLUMNS = [
+  { table: "presets", column: "fallback_preset_ids", definition: "TEXT" },
+  { table: "presets", column: "quota_source_id", definition: "TEXT" },
+] as const;
+
+function ensureForkColumns(db: PluginDatabase): void {
+  for (const { table, column, definition } of FORK_COLUMNS) {
+    const columns = db.prepare<[], { name: string }>(`PRAGMA table_info(${table})`).all();
+    if (!columns.some((existing) => existing.name === column)) {
+      db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+}
 
 export function initializeTasksSchema(db: PluginDatabase): void {
   db.pragma("foreign_keys = ON");
@@ -291,6 +302,7 @@ export function initializeTasksSchema(db: PluginDatabase): void {
 
   migrate();
   allowOnHoldStatus(db);
+  ensureForkColumns(db);
 }
 
 const OLD_STATUSES = "'in_progress', 'in_review'";
