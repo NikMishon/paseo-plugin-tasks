@@ -1043,6 +1043,7 @@ export function createDomainHandlers(
       labelIds?: string[];
       idea?: boolean;
       sourceBbProjectId?: string | null;
+      createdByThreadId?: string | null;
     }) {
       try {
         validateTaskParent(store, input.projectId, input.parentTaskId ?? null);
@@ -1058,6 +1059,7 @@ export function createDomainHandlers(
             parentTaskId: input.parentTaskId ?? null,
             idea: input.idea,
             sourceBbProjectId: input.sourceBbProjectId ?? null,
+            createdByThreadId: input.createdByThreadId ?? null,
           });
           replaceTaskLabels(store, created.id, input.labelIds ?? []);
           return apiTask(store, created);

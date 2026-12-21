@@ -254,6 +254,10 @@ const MIGRATIONS = [
     ALTER TABLE projects ADD COLUMN auto_start_preset_id TEXT;
     ALTER TABLE tasks ADD COLUMN nudged_at TEXT;
   `,
+  `
+    ALTER TABLE tasks ADD COLUMN created_by_thread_id TEXT;
+    CREATE INDEX idx_tasks_created_by_thread ON tasks(created_by_thread_id);
+  `,
 ] as const;
 
 export function initializeTasksSchema(db: PluginDatabase): void {

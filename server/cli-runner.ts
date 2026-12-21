@@ -734,6 +734,7 @@ export async function runTasksCli(
         dueDate: getFlag(parsed, "due", "due-date") ?? null,
         parentTaskId: parent?.id ?? null,
         labelIds,
+        createdByThreadId: invokingThreadId || null,
       });
       if (!created.ok) throw new TasksCliError(created.error.message);
       const task = created.task;
@@ -835,6 +836,7 @@ export async function runTasksCli(
           description,
           idea: true,
           sourceBbProjectId: project ? null : paseoProjectId,
+          createdByThreadId: invokingThreadId || null,
         });
         if (!created.ok) throw new TasksCliError(created.error.message);
         if (invokingThreadId) {
@@ -855,6 +857,7 @@ export async function runTasksCli(
         title,
         description: `${description}\n\nProposed while working on ${source.key}.`.trim(),
         idea: true,
+        createdByThreadId: invokingThreadId || null,
       });
       if (!created.ok) throw new TasksCliError(created.error.message);
       const task = created.task;

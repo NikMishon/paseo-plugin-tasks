@@ -90,6 +90,7 @@ interface TaskRow {
   stage: string | null;
   idea: number;
   source_bb_project_id: string | null;
+  created_by_thread_id: string | null;
   attention: Task["attention"];
   agent_status: Task["agentStatus"];
   agent_note: string | null;
@@ -460,6 +461,7 @@ function taskFromRow(row: TaskRow): Task {
     stage: row.stage,
     idea: row.idea === 1,
     sourceBbProjectId: row.source_bb_project_id,
+    createdByThreadId: row.created_by_thread_id,
     attention: row.attention,
     agentStatus: row.agent_status,
     agentNote: row.agent_note,
@@ -959,13 +961,15 @@ export function createTasksStore(db: PluginDatabase) {
           string,
           number,
           string | null,
+          string | null,
         ]
       >(
         `
       INSERT INTO tasks (
         id, project_id, number, title, description, status, priority, due_date,
-        parent_task_id, position, created_at, updated_at, idea, source_bb_project_id
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        parent_task_id, position, created_at, updated_at, idea, source_bb_project_id,
+        created_by_thread_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `,
       ).run(
         id,
@@ -982,6 +986,7 @@ export function createTasksStore(db: PluginDatabase) {
         createdAt,
         input.idea === true ? 1 : 0,
         input.sourceBbProjectId ?? null,
+        input.createdByThreadId ?? null,
       );
       return requireTask(id);
     },

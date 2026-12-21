@@ -703,6 +703,26 @@ describe("paseo-plugin-tasks", () => {
     });
   });
 
+  it("adds created_by_thread_id when migrating an existing database", () => {
+    const project = domain.createProject({ name: "Legacy", prefix: "LEG", color: "blue" }).project;
+    const created = domain.createTask({ projectId: project.id, title: "Old task", createdByThreadId: "s9" });
+    if (!created.ok) throw new Error("task not created");
+    const version = (store.db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number }).v;
+    store.db.exec(`
+      DROP INDEX idx_tasks_created_by_thread;
+      ALTER TABLE tasks DROP COLUMN created_by_thread_id;
+      DELETE FROM schema_version WHERE version = ${version};
+    `);
+    store.db.close();
+
+    store = createApiStore(openTasksDatabase(join(tempDir, "tasks.db")), tempDir);
+    domain = createDomainHandlers(store, () => mockPaseo as never);
+    expect(domain.getTask({ taskId: created.task.id }).task).toMatchObject({ title: "Old task", createdByThreadId: null });
+    const next = domain.createTask({ projectId: project.id, title: "New", createdByThreadId: "s2" });
+    if (!next.ok) throw new Error("task not created");
+    expect(next.task.createdByThreadId).toBe("s2");
+  });
+
   it("validates project stages", () => {
     const project = domain.createProject({
       name: "Feature",
@@ -1246,6 +1266,23 @@ describe("paseo-plugin-tasks", () => {
       expect(second.stdout).toContain("Suggested PROD-2");
       expect(local.listSessionIdeas().ideas.map((i) => [i.threadId, i.task.key])).toEqual([["s2", "PROD-2"]]);
       expect(local.getTaskByKey({ taskKey: "PROD-2" }).task?.sourceBbProjectId).toBeNull();
+    });
+    it("records the creating session in created_by_thread_id", async () => {
+      const project = domain.createProject({ name: "Ops", prefix: "OPS", color: "blue" }).project;
+      const byKey = (key: string) => domain.getTaskByKey({ taskKey: key }).task!;
+
+      const created = await runTasksCli(["create", "--project", project.prefix, "--title", "Fix login"], store, domain, { threadId: "s1" });
+      expect(created).toMatchObject({ exitCode: 0, stdout: "Created OPS-1  Fix login" });
+      expect(byKey("OPS-1").createdByThreadId).toBe("s1");
+      expect((await domain.listComments({ taskId: byKey("OPS-1").id })).comments).toEqual([]);
+      expect(sentPrompts).toHaveLength(0);
+
+      vi.stubEnv("PASEO_AGENT_ID", "");
+      vi.stubEnv("BB_THREAD_ID", "");
+      await runTasksCli(["create", "--project", project.prefix, "--title", "Add rate limit"], store, domain);
+      vi.unstubAllEnvs();
+      expect(byKey("OPS-2").createdByThreadId).toBeNull();
+      expect(store.tasks.listTasks({}).filter((t) => t.createdByThreadId === "s1").map((t) => t.key)).toEqual(["OPS-1"]);
     });
   });
 

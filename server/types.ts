@@ -55,6 +55,8 @@ export interface Task {
   idea: boolean;
   // Paseo project of the session that proposed it from an unlinked folder.
   sourceBbProjectId: string | null;
+  // Session that created the task; null for tasks made outside a session.
+  createdByThreadId: string | null;
   // Set while an agent on the open task waits for approval or has failed.
   attention: "waiting" | "failed" | "stopped" | null;
   // Most urgent state across attached agent threads; null without threads.
@@ -177,6 +179,7 @@ export interface CreateTaskInput {
   parentTaskId?: string | null;
   idea?: boolean;
   sourceBbProjectId?: string | null;
+  createdByThreadId?: string | null;
 }
 
 export interface UpdateTaskInput {
