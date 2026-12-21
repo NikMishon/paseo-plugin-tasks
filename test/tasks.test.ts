@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -269,6 +270,37 @@ describe("paseo-plugin-tasks", () => {
       const mcp = await fetch(`${bridge.url}/mcp`, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "tasks_delegate", arguments: {} } }) }).then((r) => r.json());
       expect(mcp.result.isError).toBe(true);
       expect(mcp.result.content[0].text).toContain("daemon unavailable");
+    } finally { await bridge.close(); }
+  });
+
+  it("generated CLI and MCP scripts report HTTP 401 instead of succeeding silently", async () => {
+    const bridge = await startTasksBridge(store, domain);
+    try {
+      const binDir = join(store.dataDir, "bin");
+      const good = JSON.parse(await readFile(join(store.dataDir, "bridge.json"), "utf8"));
+      const staleFile = join(tempDir, "stale-bridge.json");
+      await writeFile(staleFile, JSON.stringify({ ...good, token: "stale" }));
+      const env = { ...process.env, PASEO_TASKS_BRIDGE_FILE: staleFile };
+      const cliPath = join(tempDir, "cli.mjs");
+      await copyFile(join(binDir, "paseo-tasks"), cliPath);
+      const run = (args: string[], input?: string) =>
+        new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+          const child = execFile(process.execPath, args, { env, encoding: "utf8" }, (error, stdout, stderr) =>
+            resolve({ code: error ? (error as { code?: number }).code ?? 1 : 0, stdout, stderr }));
+          child.stdin?.end(input);
+        });
+      const cli = await run([cliPath, "list"]);
+      expect(cli.code).toBe(1);
+      expect(cli.stderr).toContain("Error: Paseo Tasks bridge returned HTTP 401: unauthorized");
+      expect(cli.stderr).toContain("stale");
+      const mcp = await run(
+        [join(binDir, "tasks-mcp.mjs")],
+        JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) + "\n",
+      );
+      const reply = JSON.parse(mcp.stdout.trim());
+      expect(reply.id).toBe(7);
+      expect(reply.error.code).toBe(-32603);
+      expect(reply.error.message).toContain("HTTP 401");
     } finally { await bridge.close(); }
   });
 

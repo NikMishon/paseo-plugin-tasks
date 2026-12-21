@@ -490,7 +490,24 @@ try {
       projectId: process.env.PASEO_PROJECT_ID || process.env.BB_PROJECT_ID,
     }),
   });
-  const result = await response.json();
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    result = null;
+  }
+  if (!response.ok) {
+    const detail = result && typeof result.error === "string" ? result.error : response.statusText || "request failed";
+    console.error(\`Error: Paseo Tasks bridge returned HTTP \${response.status}: \${detail}\`);
+    if (response.status === 401) {
+      console.error("The bridge token may be stale. Restart the agent session or the Paseo plugin so it picks up the new token.");
+    }
+    process.exit(1);
+  }
+  if (!result || typeof result !== "object") {
+    console.error("Error: Paseo Tasks bridge returned an unexpected response.");
+    process.exit(1);
+  }
   if (result.stdout) {
     process.stdout.write(result.stdout.endsWith("\\n") ? result.stdout : result.stdout + "\\n");
   }
@@ -542,6 +559,18 @@ rl.on("line", async (line) => {
     });
     if (res.status === 204) return;
     const text = await res.text();
+    if (!res.ok) {
+      if (msg && msg.id !== undefined) {
+        let detail = res.statusText || "request failed";
+        try { const parsed = JSON.parse(text); if (parsed && typeof parsed.error === "string") detail = parsed.error; } catch {}
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32603, message: \`Paseo Tasks bridge returned HTTP \${res.status}: \${detail}\` },
+        }) + "\\n");
+      }
+      return;
+    }
     if (text.trim()) {
       process.stdout.write(text.trim() + "\\n");
     }
