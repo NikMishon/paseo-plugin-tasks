@@ -53,6 +53,7 @@ import {
   StatusBadge,
   StatusIcon,
 } from "./badges";
+import { projectFilter, rememberProject, type MainScreen } from "./project-selection";
 import { SessionInbox } from "./adopt";
 import { TaskDetailView } from "./detail-view";
 import {
@@ -81,7 +82,7 @@ function TasksBoardAndListShell({
   theme,
   compact,
   initialTaskKey,
-  initialProjectId,
+  main,
   linkedPaseoProjectId,
   openAgent,
   openWorkspace,
@@ -89,7 +90,7 @@ function TasksBoardAndListShell({
   theme: PluginTheme;
   compact: boolean;
   initialTaskKey?: string | null;
-  initialProjectId?: string | null;
+  main?: MainScreen;
   linkedPaseoProjectId?: string | null;
   openAgent?: (input: { readonly agentId: string }) => void;
   openWorkspace?: (input: { readonly workspaceId: string }) => void;
@@ -108,9 +109,12 @@ function TasksBoardAndListShell({
   const sidebarSummary = useRpc(sidebarSummaryRpc);
   const seedDemo = useRpc(seedDemoRpc);
 
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(
-    initialProjectId ?? null,
-  );
+  const [projectId, setProjectId] = useState<string | null>();
+  function selectProject(id: string | null) {
+    setProjectId(id);
+    if (main) rememberProject(main.hostId, id);
+  }
+
   const [selectedTaskKey, setSelectedTaskKey] = useState<string | null>(
     initialTaskKey ?? null,
   );
@@ -148,12 +152,6 @@ function TasksBoardAndListShell({
     }
   }, [initialTaskKey]);
 
-  useEffect(() => {
-    if (initialProjectId !== undefined) {
-      setSelectedProjectId(initialProjectId || null);
-    }
-  }, [initialProjectId]);
-
   const projectsQuery = useQuery({
     queryKey: ["tasks", "projects"],
     queryFn: () => listProjects({}),
@@ -171,6 +169,11 @@ function TasksBoardAndListShell({
   });
 
   const projects = projectsQuery.data?.projects ?? [];
+  const { projectId: selectedProjectId, enabled } = projectFilter(
+    main,
+    projectId,
+    projectsQuery.data?.projects,
+  );
   const folders = foldersQuery.data?.folders ?? [];
   const summaries = summaryQuery.data?.projects ?? [];
   const summaryByProject = useMemo(
@@ -184,11 +187,12 @@ function TasksBoardAndListShell({
       const match = projects.find(
         (p) => p.linkedBbProjectId === linkedPaseoProjectId,
       );
-      if (match) setSelectedProjectId(match.id);
+      if (match) setProjectId(match.id);
     }
   }, [linkedPaseoProjectId, projects, selectedProjectId]);
 
   const tasksQuery = useQuery({
+    enabled,
     queryKey: [
       "tasks",
       "list",
@@ -700,6 +704,25 @@ function TasksBoardAndListShell({
     }
   }
 
+  if (!enabled) {
+    return (
+      <View style={{ flex: 1, justifyContent: "center", alignItems: "center" }}>
+        <Text style={{ color: theme.colors.foregroundMuted }}>
+          {projectsQuery.isError ? "Could not load projects." : "Loading projects…"}
+        </Text>
+        {projectsQuery.isError ? (
+          <Pressable
+            accessibilityRole="button"
+            onPress={() => void projectsQuery.refetch()}
+            style={{ marginTop: 12, paddingVertical: 6, paddingHorizontal: 12 }}
+          >
+            <Text style={{ color: theme.colors.foreground }}>Retry</Text>
+          </Pressable>
+        ) : null}
+      </View>
+    );
+  }
+
   // On compact layouts, when a task is open, show full-screen detail with a back bar
   if (compact && selectedTaskKey) {
     return (
@@ -774,7 +797,7 @@ function TasksBoardAndListShell({
             <Pressable
               accessibilityRole="button"
               onPress={() => {
-                setSelectedProjectId(null);
+                selectProject(null);
                 setActiveOnly(false);
                 setNeedsYou(false);
               }}
@@ -956,7 +979,7 @@ function TasksBoardAndListShell({
                         key={project.id}
                         accessibilityRole="button"
                         onPress={() => {
-                          setSelectedProjectId(project.id);
+                          selectProject(project.id);
                           setNeedsYou(false);
                         }}
                         style={{
@@ -1018,7 +1041,7 @@ function TasksBoardAndListShell({
                     key={project.id}
                     accessibilityRole="button"
                     onPress={() => {
-                      setSelectedProjectId(project.id);
+                      selectProject(project.id);
                       setNeedsYou(false);
                     }}
                     style={{
@@ -1362,7 +1385,7 @@ function TasksBoardAndListShell({
               <Pressable
                 accessibilityRole="button"
                 onPress={() => {
-                  setSelectedProjectId(null);
+                  selectProject(null);
                   setNeedsYou(false);
                 }}
                 style={{
@@ -1419,7 +1442,7 @@ function TasksBoardAndListShell({
                     key={p.id}
                     accessibilityRole="button"
                     onPress={() => {
-                      setSelectedProjectId(p.id);
+                      selectProject(p.id);
                       setNeedsYou(false);
                     }}
                     style={{
@@ -2456,6 +2479,7 @@ function DragGhost({
 }
 
 export function TasksScreen({
+  host,
   theme,
   layout,
   params,
@@ -2467,7 +2491,8 @@ export function TasksScreen({
         theme={theme}
         compact={layout.compact}
         initialTaskKey={params.taskKey ?? null}
-        initialProjectId={params.projectId ?? null}
+        key={JSON.stringify([host.id, params.projectId, params.taskKey])}
+        main={{ hostId: host.id, params }}
         openAgent={navigation?.openAgent}
         openWorkspace={navigation?.openWorkspace}
       />
