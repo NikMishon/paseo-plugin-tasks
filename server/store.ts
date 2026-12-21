@@ -1123,9 +1123,11 @@ export function createTasksStore(db: PluginDatabase) {
             ? "WHERE (cursor_priority, cursor_due_null, cursor_due_date, cursor_project_id, cursor_status, cursor_position, cursor_id) > (@cursorPriority, @cursorDueNull, @cursorDueDate, @cursorProjectId, @cursorStatus, @cursorPosition, @cursorId)"
             : "WHERE (cursor_due_null, cursor_due_date, cursor_priority, cursor_project_id, cursor_status, cursor_position, cursor_id) > (@cursorDueNull, @cursorDueDate, @cursorPriority, @cursorProjectId, @cursorStatus, @cursorPosition, @cursorId)";
     if (cursor !== null) {
-      parameters.cursorPriority = cursor.key.priority;
-      parameters.cursorDueNull = cursor.key.dueNull;
-      parameters.cursorDueDate = cursor.key.dueDate;
+      if (sort !== "manual") {
+        parameters.cursorPriority = cursor.key.priority;
+        parameters.cursorDueNull = cursor.key.dueNull;
+        parameters.cursorDueDate = cursor.key.dueDate;
+      }
       parameters.cursorProjectId = cursor.key.projectId;
       parameters.cursorStatus = cursor.key.status;
       parameters.cursorPosition = cursor.key.position;

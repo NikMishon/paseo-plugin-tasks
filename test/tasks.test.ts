@@ -348,6 +348,32 @@ describe("paseo-plugin-tasks", () => {
     );
   });
 
+  it("walks every page for each sort without repeating tasks", () => {
+    const proj = domain.createProject({ name: "Pages", prefix: "PG", color: "blue" }).project;
+    for (const [title, priority, dueDate] of [
+      ["A", "low", "2026-10-03"],
+      ["B", "urgent", undefined],
+      ["C", "medium", "2026-10-01"],
+    ] as const) {
+      domain.createTask({ projectId: proj.id, title, priority, status: "todo", dueDate });
+    }
+    for (const sort of ["manual", "priority", "due"] as const) {
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      let last: string | null = "start";
+      for (let i = 0; i < 5; i++) {
+        const page = domain.listTasks({ projectId: proj.id, limit: 1, sort, cursor });
+        seen.push(...page.tasks.map((t) => t.key));
+        last = page.nextCursor ?? null;
+        if (last === null) break;
+        cursor = last;
+      }
+      expect(last).toBeNull();
+      expect(seen).toHaveLength(3);
+      expect(new Set(seen).size).toBe(3);
+    }
+  });
+
   it("starts a task that enters Todo when its project has an auto-start preset, and only then", async () => {
     const preset = domain.listPresets().presets[0]!;
     const project = domain.createProject({ name: "Auto", prefix: "AUTO", color: "blue", linkedBbProjectId: "prj_demo123" }).project;
