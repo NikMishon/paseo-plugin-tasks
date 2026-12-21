@@ -1,3 +1,4 @@
+import { prefixError } from "./prefix";
 import type { PluginTheme } from "@getpaseo/plugin";
 import { useRpc } from "@getpaseo/plugin/client";
 import {
@@ -37,6 +38,7 @@ import {
   listPresetsRpc,
   listProjectsRpc,
   listProviderCatalogRpc,
+  renameProjectPrefixRpc,
   updateProjectRpc,
   type Project,
 } from "../shared/contract";
@@ -458,6 +460,7 @@ export function ManageModal({
   const listProjects = useRpc(listProjectsRpc);
   const createProject = useRpc(createProjectRpc);
   const updateProject = useRpc(updateProjectRpc);
+  const renamePrefix = useRpc(renameProjectPrefixRpc);
   const deleteProject = useRpc(deleteProjectRpc);
   const listFolders = useRpc(listFoldersRpc);
   const createFolder = useRpc(createFolderRpc);
@@ -510,6 +513,7 @@ export function ManageModal({
   const [projFolderId, setProjFolderId] = useState<string | null>(null);
   const [projLinkedId, setProjLinkedId] = useState<string | null>(null);
   const [projStages, setProjStages] = useState("");
+  const [prefixDrafts, setPrefixDrafts] = useState<Record<string, string>>({});
   const [stageDrafts, setStageDrafts] = useState<Record<string, string>>({});
   const [newFolderName, setNewFolderName] = useState("");
 
@@ -605,6 +609,27 @@ export function ManageModal({
     try {
       await updateProject({ projectId: project.id, autoStartPresetId: presetId });
       invalidateAll();
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  async function handleSavePrefix(project: Project) {
+    const draft = (prefixDrafts[project.id] ?? project.prefix).trim();
+    if (draft === project.prefix || prefixError(draft, project.id, projects)) {
+      return;
+    }
+    try {
+      const res = await renamePrefix({ projectId: project.id, prefix: draft });
+      if (!res.ok) {
+        toast.error(res.error.message);
+        return;
+      }
+      setPrefixDrafts(({ [project.id]: _, ...rest }) => rest);
+      invalidateAll();
+      toast.show(`Renamed ${project.prefix} to ${res.project.prefix}`, {
+        variant: "success",
+      });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     }
@@ -877,6 +902,57 @@ export function ManageModal({
                           );
                         })}
                       </View>
+                    </View>
+
+                    <View style={{ gap: 4 }}>
+                      <Text
+                        style={{
+                          color: theme.colors.foregroundMuted,
+                          fontSize: 11,
+                        }}
+                      >
+                        Task prefix
+                      </Text>
+                      <TextInput
+                        value={prefixDrafts[p.id] ?? p.prefix}
+                        onChangeText={(text) =>
+                          setPrefixDrafts((prev) => ({
+                            ...prev,
+                            [p.id]: text.toUpperCase(),
+                          }))
+                        }
+                        onBlur={() => void handleSavePrefix(p)}
+                        onSubmitEditing={() => void handleSavePrefix(p)}
+                        autoCapitalize="characters"
+                        maxLength={10}
+                        placeholderTextColor={theme.colors.foregroundMuted}
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 6,
+                          borderRadius: 6,
+                          backgroundColor: theme.colors.surface1,
+                          color: theme.colors.foreground,
+                          fontSize: 12,
+                        }}
+                      />
+                      {(() => {
+                        const draft = (prefixDrafts[p.id] ?? p.prefix).trim();
+                        if (draft === p.prefix) return null;
+                        const error = prefixError(draft, p.id, projects);
+                        return (
+                          <Text
+                            style={{
+                              color: error
+                                ? theme.colors.statusDanger
+                                : theme.colors.foregroundMuted,
+                              fontSize: 11,
+                            }}
+                          >
+                            {error ??
+                              `Keys using ${p.prefix} will stop resolving. Press Enter to rename.`}
+                          </Text>
+                        );
+                      })()}
                     </View>
 
                     <View style={{ gap: 4 }}>
