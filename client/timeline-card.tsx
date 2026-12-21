@@ -5,6 +5,7 @@ import {
   type PluginTimelineItemProps,
 } from "@getpaseo/plugin/client";
 import { Icon, useRevealedText, useToast } from "@getpaseo/plugin/client/react-native";
+import * as PaseoUi from "@getpaseo/plugin/client/ui";
 import {
   SettingsAction,
   SettingsCard,
@@ -24,6 +25,11 @@ import {
 import { tasksSettings } from "../shared/settings";
 import { PriorityBadge, StatusBadge, StatusIcon } from "./badges";
 
+const Markdown =
+  "Markdown" in PaseoUi
+    ? (PaseoUi.Markdown as React.ComponentType<{ children: string }>)
+    : undefined;
+
 export function TaskTimelineTextItem({
   item,
   theme,
@@ -31,16 +37,20 @@ export function TaskTimelineTextItem({
   const revealed = useRevealedText(item.data.text, item.data.phase);
   return (
     <View style={{ paddingVertical: 4 }}>
-      <Text
-        selectable
-        style={{
-          color: theme.colors.foreground,
-          fontSize: 14,
-          lineHeight: 20,
-        }}
-      >
-        {revealed}
-      </Text>
+      {Markdown ? (
+        <Markdown>{revealed}</Markdown>
+      ) : (
+        <Text
+          selectable
+          style={{
+            color: theme.colors.foreground,
+            fontSize: 14,
+            lineHeight: 20,
+          }}
+        >
+          {revealed}
+        </Text>
+      )}
     </View>
   );
 }
