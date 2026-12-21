@@ -126,6 +126,22 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "tasks_delete",
+    description:
+      "Delete tasks permanently (also their attachments). Dry run by default: lists what would go. Give keys, or status (+ project, olderThanDays) for bulk. Set confirm: true to delete; this fails unless the user turned on task deletion in the Tasks settings. Max 200 a call.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        keys: { type: "array", items: { type: "string" } },
+        status: { type: "string", description: "Bulk: only tasks in this status" },
+        project: { type: "string" },
+        olderThanDays: { type: "number" },
+        confirm: { type: "boolean", description: "true deletes; otherwise dry run" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "tasks_update",
     description:
       "Update a task's status or fields. Before in_review or done, comment: **Evidence for `KEY`** — VERDICT, followed by **What ran** and **What was not covered** sections with details. Verdict: PASS, PASS WITH GAPS, FAILED CHECK, NOTHING CHECKABLE, or BLOCKED. Done requires PASS, PASS WITH GAPS, or NOTHING CHECKABLE.",
@@ -385,6 +401,14 @@ async function executeMcpToolCall(
       if (typeof args.description === "string") {
         argv.push("--description", args.description);
       }
+      break;
+    case "tasks_delete":
+      argv.push("delete", "--json");
+      if (Array.isArray(args.keys)) argv.push(...args.keys.map(String));
+      if (typeof args.status === "string" && args.status) argv.push("--status", args.status);
+      if (typeof args.project === "string" && args.project) argv.push("--project", args.project);
+      if (typeof args.olderThanDays === "number") argv.push("--older-than", `${args.olderThanDays}d`);
+      if (args.confirm === true) argv.push("--yes");
       break;
     case "tasks_update":
       argv.push("update", String(args.key ?? ""), "--json");

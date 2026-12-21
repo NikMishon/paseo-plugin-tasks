@@ -145,6 +145,7 @@ function parseArgv(argv: readonly string[]): ParsedArgs {
     "help",
     "h",
     "yes",
+    "dry-run",
     "notify",
     "active",
     "needs-you",
@@ -249,6 +250,8 @@ function checkInFlag(parsed: ParsedArgs): string | null | undefined {
   return value.trim().toLowerCase() === "off" ? null : value;
 }
 
+export const TASKS_DELETE_MAX_PER_CALL = 200;
+
 const HELP_TEXT = `Usage: paseo-tasks <command> [options]
 
 Commands:
@@ -260,6 +263,7 @@ Commands:
   propose [key-or-id]                 Suggest a task (--title, --description) for the user to approve; with a key, a follow-up found while working on that task
   list                                List and filter tasks (--project, --status, --priority, --label, --active, --needs-you, --search, --sort, --limit, --cursor)
   show <key-or-id>                    Show full task record, subtasks, comments, attachments, and attached agents
+  delete <key...>                     Delete tasks; also delete --status <s> [--project P] [--older-than 30d]. Dry run unless --yes; max ${TASKS_DELETE_MAX_PER_CALL} a call
   update <key-or-id>                  Update status, priority, title, description, due date, parent, labels, or stage (--label replaces labels; --add-label/--remove-label adjust them; --stage <name>, none clears)
   move <key-or-id>                    Move a task and its subtasks to --project
   comment <key-or-id>                 Add a Markdown comment (--body or --body-file, optional --notify)
@@ -1102,6 +1106,124 @@ export async function runTasksCli(
             "(none)",
           )}`,
         ].join("\n\n"),
+      };
+    }
+
+    // Task delete (dry run unless --yes)
+    if (cmd0 === "delete") {
+      const keys = [cmd1, ...restPos].filter((k): k is string => !!k);
+      const statuses = getRepeatableFlag(
+        parsed,
+        "status",
+        "statuses",
+        "state",
+      ) as TaskStatus[];
+      for (const st of statuses) {
+        if (!TASK_STATUSES.includes(st)) {
+          throw new TasksCliError(
+            `invalid status "${st}"; expected one of ${TASK_STATUSES.join(", ")}`,
+          );
+        }
+      }
+      const olderRaw = getFlag(parsed, "older-than");
+      let cutoff: number | null = null;
+      if (olderRaw !== undefined) {
+        const m = /^(\d+)\s*d?$/i.exec(olderRaw.trim());
+        if (!m) {
+          throw new TasksCliError(
+            `invalid --older-than "${olderRaw}"; use days, for example 30d`,
+          );
+        }
+        cutoff = Date.now() - Number(m[1]) * 86_400_000;
+      }
+      if (keys.length === 0 && statuses.length === 0) {
+        throw new TasksCliError(
+          "delete needs task keys or --status <status> (bulk delete never runs without a status)",
+          { code: "missing_required" },
+        );
+      }
+      if (keys.length > 0 && (cutoff !== null || getFlag(parsed, "project"))) {
+        throw new TasksCliError(
+          "--project and --older-than apply to bulk delete only; do not combine them with task keys",
+        );
+      }
+
+      let candidates: Task[];
+      if (keys.length > 0) {
+        candidates = keys.map((k) => resolveTask(domain, k));
+      } else {
+        const project = getFlag(parsed, "project")
+          ? selectedProject(domain, ctx, getFlag(parsed, "project"), false)
+          : undefined;
+        candidates = [];
+        let cursor: string | undefined;
+        do {
+          const page = domain.listTasks({
+            projectId: project?.id,
+            statuses,
+            limit: TASKS_PAGE_MAX_LIMIT,
+            cursor,
+          });
+          candidates.push(...page.tasks);
+          cursor = page.nextCursor ?? undefined;
+        } while (cursor);
+      }
+      const seen = new Set<string>();
+      const matched = candidates.filter((t) => {
+        if (seen.has(t.id)) return false;
+        seen.add(t.id);
+        if (statuses.length > 0 && !statuses.includes(t.status)) return false;
+        if (cutoff !== null && Date.parse(t.updatedAt) >= cutoff) return false;
+        return true;
+      });
+      const skipped = candidates.length - matched.length;
+      const batch = matched.slice(0, TASKS_DELETE_MAX_PER_CALL);
+      const truncated = matched.length - batch.length;
+      const apply = parsed.booleans.has("yes") && !parsed.booleans.has("dry-run");
+      if (apply && !(await domain.allowTaskDelete())) {
+        throw new TasksCliError(
+          "Deleting tasks is turned off. Turn on \"Let agents permanently delete tasks\" in the Tasks settings, or run without --yes for a dry run.",
+          { code: "delete_disabled" },
+        );
+      }
+      const deleted: string[] = [];
+      if (apply) {
+        for (const t of batch) {
+          if ((await domain.deleteTask({ taskId: t.id })).deleted) {
+            deleted.push(t.key);
+          }
+        }
+      }
+      if (wantJson) {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            dryRun: !apply,
+            matched: matched.length,
+            skipped,
+            truncated,
+            tasks: batch.map((t) => ({ key: t.key, status: t.status, title: t.title })),
+            deleted,
+          }),
+        };
+      }
+      const table = formatTable(
+        ["KEY", "STATUS", "UPDATED", "TITLE"],
+        batch.map((t) => [t.key, t.status, t.updatedAt.slice(0, 10), t.title]),
+        "No matching tasks.",
+      );
+      const notes = [
+        skipped > 0 ? `${skipped} skipped (status or age did not match).` : "",
+        truncated > 0
+          ? `${truncated} more match; limit is ${TASKS_DELETE_MAX_PER_CALL} a call. Run again.`
+          : "",
+      ].filter(Boolean);
+      const summary = apply
+        ? `Deleted ${deleted.length} task(s).`
+        : `Dry run: ${batch.length} task(s) would be deleted. Add --yes to delete.`;
+      return {
+        exitCode: 0,
+        stdout: [table, ...notes, summary].join("\n"),
       };
     }
 

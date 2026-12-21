@@ -305,6 +305,16 @@ export function TasksSettingsScreen({ theme }: PluginSurfaceProps) {
               )
             }
           />
+          <SettingsSwitch
+            label="Let agents permanently delete tasks"
+            value={values.allowTaskDelete}
+            onValueChange={(next) =>
+              void settings.save(
+                { ...values, allowTaskDelete: next },
+                revision,
+              )
+            }
+          />
         </SettingsCard>
       </SettingsSection>
 

@@ -911,9 +911,11 @@ export function createDomainHandlers(
   getPaseo: () => PaseoApi | null,
   runCli: PaseoCliRunner = runPaseoCli,
   requireEvidence: () => Promise<boolean> = async () => false,
+  allowTaskDelete: () => Promise<boolean> = async () => false,
 ) {
   const handlers = {
     requireEvidence,
+    allowTaskDelete,
     createFolder(input: { name: string; parentFolderId?: string | null }) {
       const folder = store.tasks.createFolder(input);
       return { folder };

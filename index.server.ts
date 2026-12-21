@@ -85,6 +85,9 @@ export default function contribute(server: PluginServerContext) {
   const domain = createDomainHandlers(store, () => latestPaseo, undefined, async () => {
     const current = await settings.read();
     return current.status === "ready" && current.values.requireReviewEvidence;
+  }, async () => {
+    const current = await settings.read();
+    return current.status === "ready" && current.values.allowTaskDelete;
   });
 
   let bridgeConnection: Awaited<ReturnType<typeof connectBridgeDaemon>> | null = null;
@@ -124,6 +127,7 @@ export default function contribute(server: PluginServerContext) {
             defaultView: "board" as const,
             showCompletedInBoard: true,
             requireReviewEvidence: false,
+            allowTaskDelete: false,
           };
 
     const activeBridge = bridge ?? (await bridgeReady);
