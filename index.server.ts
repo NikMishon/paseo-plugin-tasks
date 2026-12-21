@@ -58,6 +58,7 @@ import {
   uploadAttachmentRpc,
 } from "./shared/contract";
 import { tasksSettings } from "./shared/settings";
+import { resolveNodeCommand } from "./server/node-bin";
 import { startTasksBridge, type TasksBridgeHandle } from "./server/bridge";
 import { connectBridgeDaemon } from "./server/daemon-connection";
 import {
@@ -100,6 +101,7 @@ export default function contribute(server: PluginServerContext) {
   };
 
   let bridge: TasksBridgeHandle | null = null;
+  const nodeCommand = resolveNodeCommand();
   const bridgeReady = startTasksBridge(store, domain, ensureBridgePaseo)
     .then((handle) => {
       bridge = handle;
@@ -144,11 +146,10 @@ export default function contribute(server: PluginServerContext) {
         ...nextConfig.mcpServers,
         tasks: {
           type: "stdio",
-          command: process.execPath,
+          command: nodeCommand.command,
           args: [activeBridge.mcpScriptPath],
           env: {
-            // In the packaged desktop app process.execPath is Electron; this makes it run the script as node.
-            ELECTRON_RUN_AS_NODE: "1",
+            ...nodeCommand.env,
             PASEO_TASKS_BRIDGE_FILE: join(store.dataDir, "bridge.json"),
           },
         },
