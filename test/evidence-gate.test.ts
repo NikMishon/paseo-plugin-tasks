@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { reviewEvidenceVerdict } from "../server/review-evidence";
+import { reviewEvidenceInstructions, reviewEvidenceVerdict } from "../server/review-evidence";
 const hasReviewEvidence = (...args: Parameters<typeof reviewEvidenceVerdict>) => reviewEvidenceVerdict(...args) !== null;
 
 const evidence = (key: string, verdict: string, ran = "Tests passed", gaps = "None") =>
@@ -26,5 +26,17 @@ describe("review evidence", () => {
   it("uses the latest evidence and does not let normal comments reset it", () => {
     expect(hasReviewEvidence([user(evidence("TASKS-1", "PASS")), user("notes")], "TASKS-1")).toBe(true);
     expect(hasReviewEvidence([user(evidence("TASKS-1", "PASS")), user("**Evidence for `TASKS-1`** — PASS")], "TASKS-1")).toBe(false);
+  });
+  it("rejects its own unfilled template", () => {
+    const template = reviewEvidenceInstructions("TASKS-1");
+    expect(template).toContain("— <PASS | PASS WITH GAPS | FAILED CHECK | NOTHING CHECKABLE | BLOCKED>");
+    expect(hasReviewEvidence([user(template)], "TASKS-1")).toBe(false);
+    const body = template.slice(template.indexOf("**Evidence for"));
+    expect(hasReviewEvidence([user(body)], "TASKS-1")).toBe(false);
+    expect(hasReviewEvidence([user(body.replace("<PASS | PASS WITH GAPS | FAILED CHECK | NOTHING CHECKABLE | BLOCKED>", "PASS WITH GAPS"))], "TASKS-1")).toBe(false);
+  });
+  it("rejects placeholder sentences and leftover instructions", () => {
+    expect(hasReviewEvidence([user(evidence("TASKS-1", "PASS", "Describe checks and results, or explain why none ran.", "Describe gaps or blockers, or say none."))], "TASKS-1")).toBe(false);
+    expect(hasReviewEvidence([user(evidence("TASKS-1", "PASS", "Ran tests", "Choose one verdict: PASS or BLOCKED."))], "TASKS-1")).toBe(false);
   });
 });

@@ -1,4 +1,5 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { copyFile, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -272,6 +273,37 @@ describe("paseo-plugin-tasks", () => {
     } finally { await bridge.close(); }
   });
 
+  it("generated CLI and MCP scripts report HTTP 401 instead of succeeding silently", async () => {
+    const bridge = await startTasksBridge(store, domain);
+    try {
+      const binDir = join(store.dataDir, "bin");
+      const good = JSON.parse(await readFile(join(store.dataDir, "bridge.json"), "utf8"));
+      const staleFile = join(tempDir, "stale-bridge.json");
+      await writeFile(staleFile, JSON.stringify({ ...good, token: "stale" }));
+      const env = { ...process.env, PASEO_TASKS_BRIDGE_FILE: staleFile };
+      const cliPath = join(tempDir, "cli.mjs");
+      await copyFile(join(binDir, "paseo-tasks"), cliPath);
+      const run = (args: string[], input?: string) =>
+        new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve) => {
+          const child = execFile(process.execPath, args, { env, encoding: "utf8" }, (error, stdout, stderr) =>
+            resolve({ code: error ? (error as { code?: number }).code ?? 1 : 0, stdout, stderr }));
+          child.stdin?.end(input);
+        });
+      const cli = await run([cliPath, "list"]);
+      expect(cli.code).toBe(1);
+      expect(cli.stderr).toContain("Error: Paseo Tasks bridge returned HTTP 401: unauthorized");
+      expect(cli.stderr).toContain("stale");
+      const mcp = await run(
+        [join(binDir, "tasks-mcp.mjs")],
+        JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }) + "\n",
+      );
+      const reply = JSON.parse(mcp.stdout.trim());
+      expect(reply.id).toBe(7);
+      expect(reply.error.code).toBe(-32603);
+      expect(reply.error.message).toContain("HTTP 401");
+    } finally { await bridge.close(); }
+  });
+
   it("creates folders, projects, labels, tasks, subtasks, moves across projects with key aliases, and enforces cursor revisions", () => {
     const folder = domain.createFolder({ name: "Engineering" }).folder;
     const prod = domain.createProject({
@@ -346,6 +378,32 @@ describe("paseo-plugin-tasks", () => {
     expect(domain.getTaskByKey({ taskKey: "OPS-1" }).task?.id).toBe(
       t1Res.task.id,
     );
+  });
+
+  it("walks every page for each sort without repeating tasks", () => {
+    const proj = domain.createProject({ name: "Pages", prefix: "PG", color: "blue" }).project;
+    for (const [title, priority, dueDate] of [
+      ["A", "low", "2026-10-03"],
+      ["B", "urgent", undefined],
+      ["C", "medium", "2026-10-01"],
+    ] as const) {
+      domain.createTask({ projectId: proj.id, title, priority, status: "todo", dueDate });
+    }
+    for (const sort of ["manual", "priority", "due"] as const) {
+      const seen: string[] = [];
+      let cursor: string | undefined;
+      let last: string | null = "start";
+      for (let i = 0; i < 5; i++) {
+        const page = domain.listTasks({ projectId: proj.id, limit: 1, sort, cursor });
+        seen.push(...page.tasks.map((t) => t.key));
+        last = page.nextCursor ?? null;
+        if (last === null) break;
+        cursor = last;
+      }
+      expect(last).toBeNull();
+      expect(seen).toHaveLength(3);
+      expect(new Set(seen).size).toBe(3);
+    }
   });
 
   it("starts a task that enters Todo when its project has an auto-start preset, and only then", async () => {
@@ -643,6 +701,26 @@ describe("paseo-plugin-tasks", () => {
       ok: false,
       error: { code: "stage_invalid" },
     });
+  });
+
+  it("adds created_by_thread_id when migrating an existing database", () => {
+    const project = domain.createProject({ name: "Legacy", prefix: "LEG", color: "blue" }).project;
+    const created = domain.createTask({ projectId: project.id, title: "Old task", createdByThreadId: "s9" });
+    if (!created.ok) throw new Error("task not created");
+    const version = (store.db.prepare("SELECT MAX(version) AS v FROM schema_version").get() as { v: number }).v;
+    store.db.exec(`
+      DROP INDEX idx_tasks_created_by_thread;
+      ALTER TABLE tasks DROP COLUMN created_by_thread_id;
+      DELETE FROM schema_version WHERE version = ${version};
+    `);
+    store.db.close();
+
+    store = createApiStore(openTasksDatabase(join(tempDir, "tasks.db")), tempDir);
+    domain = createDomainHandlers(store, () => mockPaseo as never);
+    expect(domain.getTask({ taskId: created.task.id }).task).toMatchObject({ title: "Old task", createdByThreadId: null });
+    const next = domain.createTask({ projectId: project.id, title: "New", createdByThreadId: "s2" });
+    if (!next.ok) throw new Error("task not created");
+    expect(next.task.createdByThreadId).toBe("s2");
   });
 
   it("validates project stages", () => {
@@ -1188,6 +1266,23 @@ describe("paseo-plugin-tasks", () => {
       expect(second.stdout).toContain("Suggested PROD-2");
       expect(local.listSessionIdeas().ideas.map((i) => [i.threadId, i.task.key])).toEqual([["s2", "PROD-2"]]);
       expect(local.getTaskByKey({ taskKey: "PROD-2" }).task?.sourceBbProjectId).toBeNull();
+    });
+    it("records the creating session in created_by_thread_id", async () => {
+      const project = domain.createProject({ name: "Ops", prefix: "OPS", color: "blue" }).project;
+      const byKey = (key: string) => domain.getTaskByKey({ taskKey: key }).task!;
+
+      const created = await runTasksCli(["create", "--project", project.prefix, "--title", "Fix login"], store, domain, { threadId: "s1" });
+      expect(created).toMatchObject({ exitCode: 0, stdout: "Created OPS-1  Fix login" });
+      expect(byKey("OPS-1").createdByThreadId).toBe("s1");
+      expect((await domain.listComments({ taskId: byKey("OPS-1").id })).comments).toEqual([]);
+      expect(sentPrompts).toHaveLength(0);
+
+      vi.stubEnv("PASEO_AGENT_ID", "");
+      vi.stubEnv("BB_THREAD_ID", "");
+      await runTasksCli(["create", "--project", project.prefix, "--title", "Add rate limit"], store, domain);
+      vi.unstubAllEnvs();
+      expect(byKey("OPS-2").createdByThreadId).toBeNull();
+      expect(store.tasks.listTasks({}).filter((t) => t.createdByThreadId === "s1").map((t) => t.key)).toEqual(["OPS-1"]);
     });
   });
 

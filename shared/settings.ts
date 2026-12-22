@@ -13,6 +13,7 @@ export const tasksSettings = defineSettings({
     collapsedBoardColumns: z.array(z.string()).default([]),
     reportSilentSubtaskAgents: z.boolean().default(false),
     requireReviewEvidence: z.boolean().default(false),
+    allowTaskDelete: z.boolean().default(false),
   }),
 });
 

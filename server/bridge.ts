@@ -126,6 +126,22 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "tasks_delete",
+    description:
+      "Delete tasks permanently (also their attachments). Dry run by default: lists what would go. Give keys, or status (+ project, olderThanDays) for bulk. Set confirm: true to delete; this fails unless the user turned on task deletion in the Tasks settings. Max 200 a call.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        keys: { type: "array", items: { type: "string" } },
+        status: { type: "string", description: "Bulk: only tasks in this status" },
+        project: { type: "string" },
+        olderThanDays: { type: "number" },
+        confirm: { type: "boolean", description: "true deletes; otherwise dry run" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "tasks_update",
     description:
       "Update a task's status or fields. Before in_review or done, comment: **Evidence for `KEY`** — VERDICT, followed by **What ran** and **What was not covered** sections with details. Verdict: PASS, PASS WITH GAPS, FAILED CHECK, NOTHING CHECKABLE, or BLOCKED. Done requires PASS, PASS WITH GAPS, or NOTHING CHECKABLE.",
@@ -386,6 +402,14 @@ async function executeMcpToolCall(
         argv.push("--description", args.description);
       }
       break;
+    case "tasks_delete":
+      argv.push("delete", "--json");
+      if (Array.isArray(args.keys)) argv.push(...args.keys.map(String));
+      if (typeof args.status === "string" && args.status) argv.push("--status", args.status);
+      if (typeof args.project === "string" && args.project) argv.push("--project", args.project);
+      if (typeof args.olderThanDays === "number") argv.push("--older-than", `${args.olderThanDays}d`);
+      if (args.confirm === true) argv.push("--yes");
+      break;
     case "tasks_update":
       argv.push("update", String(args.key ?? ""), "--json");
       if (typeof args.status === "string" && args.status) {
@@ -490,7 +514,24 @@ try {
       projectId: process.env.PASEO_PROJECT_ID || process.env.BB_PROJECT_ID,
     }),
   });
-  const result = await response.json();
+  let result;
+  try {
+    result = await response.json();
+  } catch {
+    result = null;
+  }
+  if (!response.ok) {
+    const detail = result && typeof result.error === "string" ? result.error : response.statusText || "request failed";
+    console.error(\`Error: Paseo Tasks bridge returned HTTP \${response.status}: \${detail}\`);
+    if (response.status === 401) {
+      console.error("The bridge token may be stale. Restart the agent session or the Paseo plugin so it picks up the new token.");
+    }
+    process.exit(1);
+  }
+  if (!result || typeof result !== "object") {
+    console.error("Error: Paseo Tasks bridge returned an unexpected response.");
+    process.exit(1);
+  }
   if (result.stdout) {
     process.stdout.write(result.stdout.endsWith("\\n") ? result.stdout : result.stdout + "\\n");
   }
@@ -542,6 +583,18 @@ rl.on("line", async (line) => {
     });
     if (res.status === 204) return;
     const text = await res.text();
+    if (!res.ok) {
+      if (msg && msg.id !== undefined) {
+        let detail = res.statusText || "request failed";
+        try { const parsed = JSON.parse(text); if (parsed && typeof parsed.error === "string") detail = parsed.error; } catch {}
+        process.stdout.write(JSON.stringify({
+          jsonrpc: "2.0",
+          id: msg.id,
+          error: { code: -32603, message: \`Paseo Tasks bridge returned HTTP \${res.status}: \${detail}\` },
+        }) + "\\n");
+      }
+      return;
+    }
     if (text.trim()) {
       process.stdout.write(text.trim() + "\\n");
     }
