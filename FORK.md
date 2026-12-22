@@ -8,10 +8,14 @@ Paseo plugin tracks that branch.
 
 - `server/provider-quota.ts`, `server/zerosub-usage.ts`: quota rules and ZeroSub account usage.
 - Fork tests live in their own files (`test/quota-fallback.test.ts`, `test/provider-quota.test.ts`,
-  `test/zerosub-usage.test.ts`, `test/fork-schema.test.ts`); upstream test files stay untouched.
+  `test/zerosub-usage.test.ts`, `test/fork-schema.test.ts`, `test/default-preset.test.ts`); upstream test files stay untouched.
 - Preset fields `fallbackPresetIds`, `quotaSourceId` (store, contract, CLI `--fallback`,
   `--quota-source`, Manage → Presets).
 - Permission modes for custom providers come from the provider's own mode list.
+- Task panel default preset (`shared/project-presets.ts`, `server/project-presets.ts`): the project's
+  auto-start preset, else the preset its tasks were last dispatched to, else the first; the
+  project's presets are listed first. A new-worktree preset whose base branch the repository
+  lacks is refused with a clear error before the worktree is created.
 
 ## Schema rule
 

@@ -49,6 +49,7 @@ import {
   type Task,
   type WaitingRequest,
 } from "../shared/contract";
+import { orderPresetsForProject, projectRecentPresetsRpc } from "../shared/project-presets";
 import {
   formatRelativeTime,
   LabelPill,
@@ -102,6 +103,7 @@ export function TaskDetailView({
   const listTaskThreads = useRpc(listTaskThreadsRpc);
   const listTaskPullRequests = useRpc(listTaskPullRequestsRpc);
   const listPresets = useRpc(listPresetsRpc);
+  const projectRecentPresets = useRpc(projectRecentPresetsRpc);
   const delegateTask = useRpc(delegateTaskRpc);
   const attachTaskThread = useRpc(attachTaskThreadRpc);
   const detachTaskThread = useRpc(detachTaskThreadRpc);
@@ -172,6 +174,12 @@ export function TaskDetailView({
     queryFn: () => listPresets({}),
   });
 
+  const recentPresetsQuery = useQuery({
+    queryKey: ["tasks", "projectRecentPresets", task?.projectId],
+    queryFn: () => projectRecentPresets({ projectId: task!.projectId }),
+    enabled: Boolean(task?.projectId),
+  });
+
   const [editingHeader, setEditingHeader] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [descriptionDraft, setDescriptionDraft] = useState("");
@@ -209,12 +217,10 @@ export function TaskDetailView({
     }
   }, [task, editingHeader]);
 
-  const presets = presetsQuery.data?.presets ?? [];
+  // A preset picked by hand holds only for the task it was picked on.
   useEffect(() => {
-    if (!selectedPresetId && presets.length > 0) {
-      setSelectedPresetId(presets[0]!.id);
-    }
-  }, [presets, selectedPresetId]);
+    setSelectedPresetId(null);
+  }, [task?.id]);
 
   const invalidateAll = () => {
     void queryClient.invalidateQueries({ queryKey: ["tasks"] });
@@ -279,6 +285,15 @@ export function TaskDetailView({
   const inUnsorted =
     projects.find((p) => p.id === task?.projectId)?.prefix === UNSORTED_PREFIX;
   const currentProject = projects.find((p) => p.id === task.projectId);
+  // Fork: the project's own presets come first and the first one is the default.
+  const presets = orderPresetsForProject(
+    presetsQuery.data?.presets ?? [],
+    currentProject,
+    recentPresetsQuery.data?.presetNames,
+  );
+  const activePresetId = presets.some((p) => p.id === selectedPresetId)
+    ? selectedPresetId
+    : (presets[0]?.id ?? null);
   const projectLabels = labelsQuery.data?.labels ?? [];
   const subtasks = subtasksQuery.data?.tasks ?? [];
   const comments = commentsQuery.data?.comments ?? [];
@@ -388,12 +403,12 @@ export function TaskDetailView({
   }
 
   async function handleDelegate() {
-    if (!task || !selectedPresetId) return;
+    if (!task || !activePresetId) return;
     setDelegating(true);
     try {
       const res = await delegateTask({
         taskId: task.id,
-        presetId: selectedPresetId,
+        presetId: activePresetId,
         ...(extraInstructions.trim()
           ? { extraInstructions: extraInstructions.trim() }
           : {}),
@@ -1000,7 +1015,7 @@ export function TaskDetailView({
 
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
           {presets.map((preset) => {
-            const active = preset.id === selectedPresetId;
+            const active = preset.id === activePresetId;
             return (
               <Pressable
                 key={preset.id}
@@ -1081,7 +1096,7 @@ export function TaskDetailView({
 
         <Pressable
           accessibilityRole="button"
-          disabled={delegating || !selectedPresetId}
+          disabled={delegating || !activePresetId}
           onPress={() => void handleDelegate()}
           style={{
             flexDirection: "row",
@@ -1091,7 +1106,7 @@ export function TaskDetailView({
             paddingVertical: 9,
             borderRadius: 8,
             backgroundColor: theme.colors.accent,
-            opacity: delegating || !selectedPresetId ? 0.6 : 1,
+            opacity: delegating || !activePresetId ? 0.6 : 1,
           }}
         >
           <Icon name="Play" size={13} color={theme.colors.accentForeground} />

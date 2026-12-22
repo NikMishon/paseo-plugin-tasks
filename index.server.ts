@@ -57,6 +57,7 @@ import {
   updateTaskRpc,
   uploadAttachmentRpc,
 } from "./shared/contract";
+import { projectRecentPresetsRpc } from "./shared/project-presets";
 import { tasksSettings } from "./shared/settings";
 import { resolveNodeCommand } from "./server/node-bin";
 import { startTasksBridge, type TasksBridgeHandle } from "./server/bridge";
@@ -418,6 +419,8 @@ export default function contribute(server: PluginServerContext) {
     capturePaseo(paseo);
     return domain.deletePreset(input);
   });
+  server.handle(projectRecentPresetsRpc, (input) => domain.projectRecentPresets(input));
+
   server.handle(listPresetsRpc, (_input, { paseo }) => {
     capturePaseo(paseo);
     store.ensureDefaultPresets();

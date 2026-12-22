@@ -26,6 +26,7 @@ import type {
   WaitingRequest,
 } from "../shared/contract";
 import { findPlaybookStage, readPlaybookRuns } from "./playbook-runs";
+import { describeMissingBaseBranch, listProjectRecentPresetNames } from "./project-presets";
 import {
   choosePresetByQuota,
   describeQuotaChoice,
@@ -1068,6 +1069,9 @@ export function createDomainHandlers(
     listProjects(input: { folderId?: string | null } = {}) {
       return { projects: store.tasks.listProjects(input.folderId) };
     },
+    projectRecentPresets(input: { projectId: string }) {
+      return { presetNames: listProjectRecentPresetNames(store.db, input.projectId) };
+    },
     async listPaseoProjects(paseoOverride?: PaseoApi | null) {
       const paseo = paseoOverride ?? getPaseo();
       if (!paseo) return { bbProjects: [] as PaseoProjectOption[] };
@@ -1779,6 +1783,16 @@ export function createDomainHandlers(
         targetProject.projectKind === "git";
       const dispatchedAt = new Date().toISOString();
 
+      // Fork: refuse a base branch the repository lacks before anything starts.
+      if (useWorktree && preset.baseBranch) {
+        const problem = await describeMissingBaseBranch({
+          presetName: preset.name,
+          baseBranch: preset.baseBranch,
+          repoRoot: targetProject.projectRootPath,
+        });
+        if (problem) throw new Error(problem);
+      }
+
       const workspace = await paseo.workspaces.create({
         title,
         source: useWorktree
@@ -1795,6 +1809,15 @@ export function createDomainHandlers(
               path: targetProject.projectRootPath,
               projectId: targetProject.projectId,
             },
+      }).catch((error: unknown) => {
+        // Fork: name the preset when the daemon rejects its base branch.
+        const message = error instanceof Error ? error.message : String(error);
+        if (useWorktree && preset.baseBranch && /base branch/i.test(message)) {
+          throw new Error(
+            `${message} — preset "${preset.name}" branches off "${preset.baseBranch}". Pick another preset or change its base branch in Manage → Presets.`,
+          );
+        }
+        throw error;
       });
 
       const providerSpec = preset.modelId.startsWith(`${preset.providerId}/`)
