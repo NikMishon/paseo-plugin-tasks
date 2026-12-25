@@ -230,21 +230,39 @@ describe("relay: executor runs", () => {
     expect(of(actions, "launchExecutor")).toHaveLength(0);
   });
 
-  it("4: a failed turn → one retry on the fallback preset with the error; a second failure → comment", () => {
+  const retryResume = (note = "quota exceeded"): ResumeRow => ({ taskId: "t-PLG-5", reason: "retry", workspaceId: "w-1", reportCommentId: null, note, createdAt: iso(MIN) });
+
+  it("4: a failed turn → back to Todo with a retry record; the queue retries once on the fallback; a second failure → owner", () => {
     const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "failed", lastError: "quota exceeded" });
     const t = task("PLG-5", { status: "in_progress" });
     const first = decide(snap({ tasks: [t], openRuns: [r] }));
     expect(of(first, "closeRun")[0]!.outcome).toBe("failed");
-    expect(of(first, "launchExecutor")[0]).toMatchObject({ taskId: t.id, presetName: "Dev B", attempt: 2, reason: "retry", retryError: "quota exceeded" });
+    expect(of(first, "setStatus")[0]).toMatchObject({ taskId: t.id, status: "todo" });
+    expect(of(first, "putResume")[0]!.resume).toMatchObject({ reason: "retry", workspaceId: r.workspaceId, note: "quota exceeded" });
+    expect(of(first, "launchExecutor")).toHaveLength(0); // never inline: limits apply
+    const retry = decide(snap({ tasks: [task("PLG-5")], resumes: [retryResume()] }));
+    expect(of(retry, "launchExecutor")[0]).toMatchObject({ taskId: t.id, presetName: "Dev B", attempt: 2, reason: "retry", retryError: "quota exceeded" });
     const second = decide(snap({ tasks: [t], openRuns: [{ ...r, attempt: 2 }] }));
     expect(of(second, "launchExecutor")).toHaveLength(0);
+    expect(of(second, "setStatus")[0]).toMatchObject({ status: "on_hold", addLabels: ["question"] });
     expect(of(second, "comment")[0]!.body).toContain("две попытки упали");
+    expect(of(second, "notify")).toHaveLength(1);
   });
 
   it("4: without a chain fallback the retry takes the preset's own quota fallback", () => {
     const cfg = config({ executors: { PLG: { preset: "Dev", reviewPresets: [] } } });
-    const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "failed" });
-    expect(of(decide(snap({ cfg, tasks: [task("PLG-5", { status: "in_progress" })], openRuns: [r] })), "launchExecutor")[0]!.presetName).toBe("Dev B");
+    expect(of(decide(snap({ cfg, tasks: [task("PLG-5")], resumes: [retryResume()] })), "launchExecutor")[0]!.presetName).toBe("Dev B");
+  });
+
+  it("4: a retry obeys concurrency, maxAgents, hours and runsPerTaskPerDay (review blocker 2)", () => {
+    const resumes = [retryResume()];
+    const tasks = [task("PLG-5")];
+    expect(of(decide(snap({ tasks, resumes, cfg: config({ concurrency: 0 }) })), "launchExecutor")).toHaveLength(0);
+    expect(of(decide(snap({ tasks, resumes, cfg: config({}, { maxAgents: 0 }) })), "launchExecutor")).toHaveLength(0);
+    const night = config({ workHours: { timezone: "UTC", from: "20:00", to: "21:00" } });
+    expect(of(decide(snap({ tasks, resumes, cfg: night })), "launchExecutor")).toHaveLength(0);
+    const used = [run({ role: "executor", taskId: "t-PLG-5", endedAt: iso(MIN), outcome: "failed", startedAt: iso(2 * MIN) })];
+    expect(of(decide(snap({ tasks, resumes, runsToday: used, cfg: config({ limits: { runsPerTaskPerDay: 1 } }) })), "launchExecutor")).toHaveLength(0);
   });
 
   it("5: upstream Stopped (nudge did not help) → run stuck, comment, one notice, slot free", () => {
@@ -396,7 +414,8 @@ describe("relay: handoff", () => {
     const r = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "completed", turns: 1, lastMessage: "Смотрел план.\nПервой: нет — всё ждёт владельца" });
     const actions = decide(snap({ openRuns: [r], live: live(r) }));
     expect(of(actions, "closeRun")[0]).toMatchObject({ outcome: "choice", suggestion: "нет" });
-    expect(of(actions, "archiveAgent")[0]).toMatchObject({ agentId: r.agentId, archiveOwnWorkspace: true });
+    // One workspace per card: the home task's workspace stays for the next handoff.
+    expect(of(actions, "archiveAgent")[0]).toMatchObject({ agentId: r.agentId, archiveOwnWorkspace: false });
   });
 
   it("12: a valid choice goes first; an unfit one is ignored with a journal line", () => {
@@ -524,14 +543,42 @@ describe("relay: review in In Review (§14)", () => {
     const ask = decide(snap({ tasks: [inReview()], openRuns: [r], live }));
     expect(of(ask, "send")[0]).toMatchObject({ text: VERDICT_REQUEST, nudgeRunId: r.id, nudgeTurns: 1 });
     const still = decide(snap({ tasks: [inReview()], openRuns: [{ ...r, nudgeTurns: 1, turns: 2 }], live }));
-    expect(of(still, "launchReviewer")[0]).toMatchObject({ presetName: "Review Claude", attempt: 2 });
-    const twice = decide(snap({ tasks: [inReview()], openRuns: [{ ...r, attempt: 2, lastTurn: "failed" }] }));
+    expect(of(still, "closeRun")[0]).toMatchObject({ outcome: "failed", detail: "нет вердикта после напоминания" });
+    expect(of(still, "launchReviewer")).toHaveLength(0); // the retry goes through the queue
+    const failed = { ...r, endedAt: iso(MIN), outcome: "failed" as const };
+    const retry = decide(snap({ tasks: [inReview()], taskRuns: new Map([["t-PLG-5", [failed]]]) }));
+    expect(of(retry, "launchReviewer")[0]).toMatchObject({ presetName: "Review Claude", attempt: 2 });
+    const twice = decide(snap({ tasks: [inReview()], openRuns: [{ ...r, attempt: 2, lastTurn: "failed" }], taskRuns: new Map([["t-PLG-5", [failed]]]) }));
     expect(of(twice, "ownerAcceptance")).toHaveLength(1);
   });
 
-  it("the review is not repeated once a reviewer ran after the move to In Review", () => {
-    const old = run({ role: "reviewer", taskId: "t-PLG-5", startedAt: iso(20 * MIN), endedAt: iso(15 * MIN), outcome: "failed" });
-    expect(buildQueue(snap({ tasks: [inReview()], taskRuns: new Map([["t-PLG-5", [old]]]) }))).toHaveLength(0);
+  it("28c: reminded, but no new turn ever comes → the reviewer fails after handoffTimeoutMinutes (review blocker 4)", () => {
+    const r = reviewerRun({ lastTurn: "completed", turns: 1, nudgeTurns: 1, lastTurnAt: iso(2 * 60 * MIN) });
+    const live = new Map([[r.agentId!, agent(r.agentId!, "idle")]]);
+    expect(of(decide(snap({ tasks: [inReview()], openRuns: [r], live })), "closeRun")[0]).toMatchObject({ outcome: "failed" });
+    const fresh = { ...r, lastTurnAt: iso(MIN) };
+    expect(of(decide(snap({ tasks: [inReview()], openRuns: [fresh], live })), "closeRun")).toHaveLength(0);
+  });
+
+  it("a finished review is not repeated; a failed one (launch error too) is retried once, then the owner (review blocker 3)", () => {
+    const done = run({ role: "reviewer", taskId: "t-PLG-5", startedAt: iso(20 * MIN), endedAt: iso(15 * MIN), outcome: "canceled" });
+    expect(buildQueue(snap({ tasks: [inReview()], taskRuns: new Map([["t-PLG-5", [done]]]) }))).toHaveLength(0);
+    const launchError = run({ role: "reviewer", taskId: "t-PLG-5", agentId: null, startedAt: iso(20 * MIN), endedAt: iso(20 * MIN), outcome: "failed", detail: "запуск не удался" });
+    expect(of(decide(snap({ tasks: [inReview()], taskRuns: new Map([["t-PLG-5", [launchError]]]) })), "launchReviewer")[0]).toMatchObject({ attempt: 2 });
+    const two = [launchError, { ...launchError, id: "r-x", attempt: 2 }];
+    const owner = decide(snap({ tasks: [inReview()], taskRuns: new Map([["t-PLG-5", two]]) }));
+    expect(of(owner, "launchReviewer")).toHaveLength(0);
+    expect(of(owner, "ownerAcceptance")).toHaveLength(1);
+  });
+
+  it("a failed handoff is retried once through the limits, also after a restart", () => {
+    const failed = run({ role: "handoff", taskId: "t-PLG-1", endedAt: iso(MIN), outcome: "failed" });
+    const retry = of(decide(snap({ taskRuns: new Map([["t-PLG-1", [failed]]]) })), "launchHandoff")[0]!;
+    expect(retry).toMatchObject({ attempt: 2, presetName: "Handoff B", retryOfRunId: failed.id });
+    const night = config({ workHours: { timezone: "UTC", from: "20:00", to: "21:00" } });
+    expect(of(decide(snap({ cfg: night, taskRuns: new Map([["t-PLG-1", [failed]]]) })), "launchHandoff")).toHaveLength(0);
+    const second = { ...failed, id: "r-y", attempt: 2, startedAt: iso(30 * 1000) };
+    expect(of(decide(snap({ taskRuns: new Map([["t-PLG-1", [failed, second]]]) })), "launchHandoff")).toHaveLength(0);
   });
 });
 

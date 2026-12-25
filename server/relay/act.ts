@@ -2,9 +2,9 @@
 // In dry-run every action that would change something becomes a journal line.
 import { execFile } from "node:child_process";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { TASK_CARD_KIND } from "../../shared/constants";
-import { buildSeedPrompt, type TasksApiStore, type TasksDomain } from "../domain";
-import type { Preset, Task } from "../types";
+import type { TasksApiStore, TasksDomain } from "../domain";
+import { describeWorkspace } from "../fork/workspace";
+import type { Preset } from "../types";
 import { labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./config";
 import type { Action, ChainSnapshot } from "./model";
 import { executorInstructions, handoffInstructions, reviewerInstructions } from "./prompts";
@@ -16,7 +16,6 @@ type PaseoApi = PluginHandlerContext["paseo"];
 
 export const RELAY_AUTHOR = "Эстафета";
 const LOCAL_WORKSPACE_KINDS = new Set(["directory", "local_checkout"]);
-const CLAUDE_MODE_IDS: Record<Preset["permissionMode"], string> = { full: "bypassPermissions", auto: "auto", "accept-edits": "acceptEdits" };
 
 export interface ActContext {
   store: TasksApiStore;
@@ -40,21 +39,7 @@ export function runFile(command: string, args: string[], timeoutMs = 70_000): Pr
   });
 }
 
-export async function workspaceDirectory(paseo: PaseoApi, workspaceId: string): Promise<{ directory: string | null; kind: string | null; archived: boolean } | null> {
-  try {
-    const ws = (await paseo.workspaces.ref(workspaceId).refresh()) as
-      | { workspaceDirectory?: string; projectRootPath?: string; workspaceKind?: string; archivingAt?: string | null; status?: string }
-      | null;
-    if (!ws) return null;
-    return {
-      directory: ws.workspaceDirectory ?? ws.projectRootPath ?? null,
-      kind: ws.workspaceKind ?? null,
-      archived: Boolean(ws.archivingAt) || ws.status === "archived",
-    };
-  } catch {
-    return null;
-  }
-}
+export const workspaceDirectory = describeWorkspace;
 
 export async function gitHeadOf(paseo: PaseoApi, workspaceId: string): Promise<string | null> {
   const ws = await workspaceDirectory(paseo, workspaceId);
@@ -64,76 +49,6 @@ export async function gitHeadOf(paseo: PaseoApi, workspaceId: string): Promise<s
   } catch {
     return null;
   }
-}
-
-async function modeIdFor(paseo: PaseoApi, preset: Preset): Promise<string | undefined> {
-  const provider = preset.providerId.toLowerCase();
-  if (provider === "claude") return CLAUDE_MODE_IDS[preset.permissionMode];
-  if (provider === "codex") return preset.permissionMode === "full" ? "full-access" : "auto";
-  if (provider === "command-code" && preset.permissionMode === "full") return "bypass";
-  const providers = paseo.providers as unknown as { listModes?: (p: string) => Promise<{ modes?: { id: string; isUnattended?: boolean | null }[] | null }> };
-  const modes = typeof providers.listModes === "function" ? ((await providers.listModes(preset.providerId).catch(() => ({ modes: [] }))).modes ?? []) : [];
-  if (preset.permissionMode === "full") return modes.find((m) => m.isUnattended)?.id;
-  const wanted = CLAUDE_MODE_IDS[preset.permissionMode];
-  return modes.some((m) => m.id === wanted) ? wanted : undefined;
-}
-
-// Starts an agent for a task inside an existing workspace (rework, reviewer):
-// the same branch, which a second worktree could not check out. Mirrors
-// domain.delegate without changing that upstream file. Null when the
-// workspace is gone, so the caller can fall back to delegate.
-export async function startInWorkspace(
-  paseo: PaseoApi,
-  store: TasksApiStore,
-  task: Task,
-  preset: Preset,
-  workspaceId: string,
-  extraInstructions: string,
-): Promise<{ threadId: string; workspaceId: string } | null> {
-  const ws = await workspaceDirectory(paseo, workspaceId);
-  if (!ws || ws.archived) return null;
-  const project = store.tasks.getProject(task.projectId);
-  if (!project) throw new Error(`Project not found: ${task.projectId}`);
-  const raw = `${task.key} · ${task.title}`;
-  const title = raw.length > 120 ? `${raw.slice(0, 119)}…` : raw;
-  const prompt = buildSeedPrompt({
-    task,
-    project,
-    subtasks: store.tasks.listSubtasks(task.id),
-    attachments: [...store.tasks.listAttachmentsForTask(task.id), ...store.tasks.listAttachmentsForTaskComments(task.id)],
-    recentComments: store.tasks.listComments(task.id).slice(-5),
-    threads: store.tasks.listTaskThreads(task.id),
-    presetInstructions: preset.instructions,
-    extraInstructions,
-  });
-  const modeId = await modeIdFor(paseo, preset);
-  const providerSpec = preset.modelId.startsWith(`${preset.providerId}/`) ? preset.modelId : `${preset.providerId}/${preset.modelId}`;
-  const startedAt = new Date().toISOString();
-  const agent = await paseo.workspaces.ref(workspaceId).agents.create({
-    title,
-    prompt,
-    labels: { taskKey: task.key, taskId: task.id, taskPreset: preset.name },
-    env: { PASEO_TASK_KEY: task.key, PASEO_TASK_ID: task.id, BB_TASK_KEY: task.key },
-    config: {
-      provider: providerSpec,
-      ...(preset.reasoningLevel && preset.reasoningLevel !== "default" ? { thinkingOptionId: preset.reasoningLevel } : {}),
-      ...(modeId ? { modeId } : {}),
-      ...(preset.serviceTier === "fast" ? { featureValues: { fast_mode: true } } : {}),
-    },
-  });
-  store.transaction(() => {
-    const thread = store.tasks.upsertTaskThread({ taskId: task.id, threadId: agent.id, workspaceId, presetName: preset.name, title, liveStatus: "working" });
-    store.tasks.setTaskThreadTurnStartedAt(thread.id, startedAt);
-    if (task.status === "backlog" || task.status === "todo") {
-      store.tasks.updateTask(task.id, { status: "in_progress" });
-      store.tasks.createComment({ taskId: task.id, kind: "system", authorName: "Tasks", presetName: preset.name, threadId: agent.id, body: `Status changed to In Progress · dispatched to ${preset.name}` });
-    }
-    store.tasks.createComment({ taskId: task.id, kind: "system", authorName: "Tasks", presetName: preset.name, threadId: agent.id, body: `Dispatched to ${preset.name} · ${RELAY_AUTHOR}: прежнее рабочее место` });
-  });
-  try {
-    await agent.timeline.append({ type: "plugin", id: `task-card-${task.id}`, kind: TASK_CARD_KIND, version: 1, data: { taskKey: task.key, fallbackTitle: task.title, valid: true, phase: "complete" } });
-  } catch {}
-  return { threadId: agent.id, workspaceId };
 }
 
 function describe(action: Action, snapshot: ChainSnapshot): string {
@@ -355,20 +270,30 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
       const run = state.insertRun({ chainId: chain.id, role: "executor", taskId: current.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, reason: action.reason });
       const resume = action.resume ?? null;
-      let started: { threadId: string; workspaceId: string | null } | null = null;
-      const extra = (sameWorkspace: boolean) =>
-        executorInstructions({
-          chain: chain.id,
-          key: current.key,
-          skill: config.skills.executor,
-          retryError: action.retryError ?? null,
-          resume: resume ? { reason: resume.reason, reportCommentId: resume.reportCommentId, note: resume.note, sameWorkspace } : null,
-        });
+      let started: { threadId: string; workspaceId: string | null };
+      // delegate (fork) starts in the task's live workspace, so a retry or continuation keeps its branch.
+      const sameWorkspace = Boolean(resume?.workspaceId && (await describeWorkspace(paseo, resume.workspaceId))?.archived === false);
+      const extra = executorInstructions({
+        chain: chain.id,
+        key: current.key,
+        skill: config.skills.executor,
+        retryError: action.retryError ?? null,
+        resume: resume && resume.reason !== "retry" ? { reason: resume.reason, reportCommentId: resume.reportCommentId, note: resume.note, sameWorkspace } : null,
+      });
       try {
-        if (resume?.workspaceId) started = await startInWorkspace(paseo, store, current, preset, resume.workspaceId, extra(true));
-        if (!started) started = await domain.delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra(false) }, paseo);
+        started = await domain.delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra }, paseo);
       } catch (error) {
-        state.closeRun(run.id, "failed", { detail: `запуск не удался: ${(error as Error).message}` });
+        const message = (error as Error).message;
+        state.closeRun(run.id, "failed", { detail: `запуск не удался: ${message}` });
+        if (action.attempt < 2) {
+          // One retry on the fallback preset, through the queue like a failed turn.
+          state.putResume({ taskId: current.id, reason: "retry", workspaceId: resume?.workspaceId ?? null, reportCommentId: null, note: `запуск не удался: ${message}` });
+        } else {
+          state.takeResume(current.id);
+          await perform({ kind: "setStatus", taskId: current.id, status: "on_hold", addLabels: ["question"] }, ctx, journal);
+          store.tasks.createComment({ taskId: current.id, kind: "system", authorName: RELAY_AUTHOR, presetName: null, threadId: null, body: `Эстафета: две попытки запуска не удались, решение за владельцем. Последняя ошибка: ${message}` });
+          await perform({ kind: "notify", taskKey: current.key, message: `${chain.id}: ${current.key}: две попытки исполнителя не удались (${message}).`, onceKey: `notify:two-failures:${run.id}` }, ctx, journal);
+        }
         throw error;
       }
       if (resume) state.takeResume(current.id);
@@ -394,10 +319,10 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
         reportCommentId: action.reportCommentId,
         workspaceDirectory: ws?.directory ?? null,
       });
-      let started: { threadId: string; workspaceId: string | null } | null = null;
+      let started: { threadId: string; workspaceId: string | null };
       try {
-        if (action.executorWorkspaceId && ws && !ws.archived) started = await startInWorkspace(paseo, store, current, preset, action.executorWorkspaceId, extra);
-        if (!started) started = await domain.delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra }, paseo);
+        // The card's live workspace is the executor's: delegate (fork) reuses it.
+        started = await domain.delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra }, paseo);
       } catch (error) {
         state.closeRun(run.id, "failed", { detail: `запуск не удался: ${(error as Error).message}` });
         throw error;
@@ -414,7 +339,7 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
       const run = state.insertRun({ chainId: chain.id, role: "handoff", taskId: home.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt });
       if (action.retryOfRunId) state.moveHandedOff(action.retryOfRunId, run.id);
-      else state.markHandedOff(action.reportRunIds, run.id);
+      state.markHandedOff(action.reportRunIds, run.id);
       if (action.planMtime !== null) state.updateChainState(chain.id, { planMtimeSeen: action.planMtime });
       const reports = state.listHandedTo(run.id).map((r) => {
         const t = store.tasks.getTask(r.taskId);

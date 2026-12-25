@@ -31,9 +31,12 @@ It watches task changes by wrapping methods of the `domain` object at start-up
   right before the bridge starts, and `relay.stop();` in the cleanup. Each line is marked
   `// fork: relay (FORK.md)`.
 
-`server/relay/act.ts` `startInWorkspace` mirrors the agent-creation part of `domain.delegate`
-(seed prompt, permission mode, task thread) to start an agent in an existing workspace. When
-upstream changes `delegate`, check that copy too.
+- `server/domain.ts` `delegate`: one workspace per task card. Before `paseo.workspaces.create`
+  it takes the task's live workspace (`liveTaskWorkspace` from `server/fork/workspace.ts`:
+  the newest non-archived workspace of the task's threads) and starts the agent there; only
+  without one it creates a workspace as upstream does. Marked `// fork: one workspace per card
+  (FORK.md)` on the import and the call. Upstream PR candidate. The relay starts every agent
+  through `delegate`, so it has no copy of the agent-creation code.
 
 ## Schema rule
 

@@ -5,7 +5,7 @@ import type { TasksApiStore, TasksDomain } from "../domain";
 import { act, gitHeadOf } from "./act";
 import { readRelayConfig } from "./config";
 import { decide } from "./decide";
-import { buildSnapshot, chainProjects, confirmRunAgents, loadLiveAgents } from "./snapshot";
+import { adoptOrphanRuns, buildSnapshot, chainProjects, confirmRunAgents, loadLiveAgents } from "./snapshot";
 import { createRelayState, type RelayState, type TurnOutcome } from "./state";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -110,6 +110,7 @@ export function startRelay(server: Pick<PluginServerContext, "on">, deps: RelayD
       paseo = deps.getPaseo();
     }
     if (!paseo) return false;
+    adoptOrphanRuns(deps.store, state);
     const live = await loadLiveAgents(paseo);
     await confirmRunAgents(paseo, live, state.listOpenRuns().map((r) => r.agentId).filter((id): id is string => Boolean(id)));
     let changed = false;

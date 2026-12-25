@@ -232,9 +232,8 @@ describe("relay flow", () => {
     await relay!.reconcileNow();
     expect(store.tasks.getTask(work.id)?.status).toBe("done");
     expect(fake.archivedAgents).toEqual(expect.arrayContaining([reviewer!.agentId, handoff!.agentId]));
-    // 54: the handoff's own local workspace goes too; the executor's stays.
-    expect(fake.archivedWorkspaces).toContain(handoff!.workspaceId);
-    expect(fake.archivedWorkspaces).not.toContain(executor.workspaceId);
+    // 54 + one workspace per card: agents are archived, the cards' workspaces stay.
+    expect(fake.archivedWorkspaces).toEqual([]);
 
     await relay!.reconcileNow();
     await relay!.reconcileNow();
@@ -328,10 +327,69 @@ describe("relay flow", () => {
     expect(notices.filter((n) => n[2]!.includes("разрешения"))).toHaveLength(1);
     fake.agents.get(executor.agentId)!.pendingPermissions = [];
     await turnEnds(executor.agentId, null, "failed");
-    await relay!.reconcileNow();
+    await relay!.reconcileNow(); // closes the run: Todo + retry record
+    await relay!.reconcileNow(); // the queue retries it
     expect(fake.created).toHaveLength(2);
     expect(fake.created[1]!.prompt).toContain("Это повтор: прошлая попытка упала с ошибкой «quota»");
+    // One workspace per card: the retry starts where the first attempt worked.
+    expect(fake.created[1]!.workspaceId).toBe(executor.workspaceId);
     expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+  });
+
+  it("a restart between agent creation and setRunAgent: the agent is adopted, no second one (review blocker 1)", async () => {
+    const { make } = board();
+    const work = make("Work", "in_review");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const reviewer = fake.created.find((c) => c.prompt.includes("Ты проверяющий"))!;
+    // Simulate the crash window: the run lost its agent id.
+    const open = relay!.state.listOpenRuns().find((r) => r.role === "reviewer")!;
+    store.db.prepare("UPDATE relay_runs SET agent_id = NULL WHERE id = ?").run(open.id);
+    relay!.stop();
+    relay = null;
+    start();
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => c.prompt.includes("Ты проверяющий"))).toHaveLength(1);
+    expect(relay!.state.getRun(open.id)?.agentId).toBe(reviewer.agentId);
+    expect(relay!.state.getRun(open.id)?.endedAt).toBeNull();
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_review");
+  });
+
+  it("a launch error of the reviewer is retried once, then the owner gets it (review blocker 3)", async () => {
+    const { make } = board();
+    const work = make("Work", "in_review");
+    await writeConfig({ executors: { PLG: { preset: "Dev", reviewPresets: ["Review Codex", "Review Claude"] } } });
+    preset("Review Claude", "claude");
+    const realCreate = fake.paseo.workspaces.create;
+    fake.paseo.workspaces.create = async () => {
+      throw new Error("daemon busy");
+    };
+    start();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    errors.mockRestore();
+    fake.paseo.workspaces.create = realCreate;
+    const runs = relay!.state.listRunsForTask(work.id).filter((r) => r.role === "reviewer");
+    expect(runs.map((r) => [r.attempt, r.outcome])).toEqual([[1, "failed"], [2, "failed"], [1, "owner"]]);
+    expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).toContain("approve");
+    expect(notices.some((n) => n[2]!.includes("ждёт вашей приёмки"))).toBe(true);
+  });
+
+  it("one workspace per card: a manual delegate reuses the task's live workspace, a new one only without it", async () => {
+    const { make } = board();
+    const work = make("Work");
+    const dev = store.tasks.listPresets().find((p) => p.name === "Dev")!;
+    const first = await domain.delegate({ taskId: work.id, presetId: dev.id }, fake.paseo as never);
+    const second = await domain.delegate({ taskId: work.id, presetId: dev.id }, fake.paseo as never);
+    expect(second.workspaceId).toBe(first.workspaceId);
+    expect(fake.workspaces.size).toBe(1);
+    // The workspace is gone (archived): the next delegate creates a new one.
+    fake.workspaces.delete(first.workspaceId!);
+    const third = await domain.delegate({ taskId: work.id, presetId: dev.id }, fake.paseo as never);
+    expect(third.workspaceId).not.toBe(first.workspaceId);
   });
 
   it("dry-run: nothing starts, the journal says what would happen once a day", async () => {

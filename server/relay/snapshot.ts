@@ -64,6 +64,28 @@ export async function confirmRunAgents(paseo: PaseoApi, live: Map<string, LiveAg
   }
 }
 
+// A launch interrupted by a restart: the run was written, the agent was created and
+// attached to the task, but its id never reached the run. Adopt that agent instead of
+// taking the run as ended, or a second agent would start for the same step.
+export function adoptOrphanRuns(store: TasksApiStore, state: RelayState): number {
+  const open = state.listOpenRuns();
+  const known = new Set(open.map((r) => r.agentId).filter(Boolean));
+  let adopted = 0;
+  for (const run of open) {
+    if (run.agentId) continue;
+    for (const r of state.listRunsForTask(run.taskId)) if (r.agentId) known.add(r.agentId);
+    const thread = store.tasks
+      .listTaskThreads(run.taskId)
+      .filter((t) => !known.has(t.threadId) && t.attachedAt >= run.startedAt)
+      .sort((a, b) => a.attachedAt.localeCompare(b.attachedAt))[0];
+    if (!thread) continue;
+    known.add(thread.threadId);
+    state.setRunAgent(run.id, { agentId: thread.threadId, workspaceId: thread.workspaceId, provider: run.provider, presetName: thread.presetName || run.presetName });
+    adopted += 1;
+  }
+  return adopted;
+}
+
 export function chainProjects(store: TasksApiStore, chain: ChainConfig): Project[] {
   const wanted = new Set(chain.projects.map((p) => p.toUpperCase()));
   return store.tasks.listProjects().filter((p) => wanted.has(p.prefix.toUpperCase()));

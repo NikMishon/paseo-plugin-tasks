@@ -167,19 +167,14 @@ export function decide(s: ChainSnapshot): Action[] {
     if (run.lastTurn === "canceled") return close(run, "canceled", { detail: "ход остановлен владельцем" });
     if (run.lastTurn === "failed" || agent?.status === "error") {
       const error = run.lastError ?? "ошибка хода";
+      close(run, "failed", { detail: error });
       if (run.attempt < 2) {
-        close(run, "failed", { detail: error });
-        const choice = choose({ role: "executor", prefix: task.prefix, attempt: 2, previous: run.presetName });
-        if (choice && launchesLeft > 0) {
-          launchesLeft -= 1;
-          chainWorking += 1;
-          busy.add(task.id);
-          actions.push({ kind: "launchExecutor", taskId: task.id, presetName: choice.presetName, why: choice.why, attempt: 2, reason: "retry", retryError: error, urgent: has(task, "urgent") });
-        }
+        // The retry goes through the queue, so it obeys concurrency, maxAgents, hours and limits.
+        setStatus(task, { status: "todo" });
+        actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "retry", workspaceId: run.workspaceId, reportCommentId: null, note: error } });
         return;
       }
-      close(run, "failed", { detail: error });
-      actions.push({ kind: "comment", taskId: task.id, onceKey: `two-failures:${run.id}`, body: `Эстафета: две попытки упали. Последняя ошибка: ${error}` });
+      twoFailures(task, run.id, error);
       return;
     }
     if (task.stopped) {
@@ -199,6 +194,13 @@ export function decide(s: ChainSnapshot): Action[] {
     if (run.lastTurn === "completed" && run.lastTurnAt && now - Date.parse(run.lastTurnAt) >= chain.reportGraceMinutes * MINUTE) {
       actions.push({ kind: "send", agentId: agent.id, text: REPORT_REQUEST, onceKey: `report-request:${run.id}`, nudgeTaskId: task.id });
     }
+  };
+
+  // Two attempts failed: the owner decides (On Hold + question is waiting on a person).
+  const twoFailures = (task: TaskView, runId: string, error: string) => {
+    setStatus(task, { status: "on_hold", add: ["question"] });
+    actions.push({ kind: "comment", taskId: task.id, onceKey: `two-failures:${runId}`, body: `Эстафета: две попытки упали, решение за владельцем. Последняя ошибка: ${error}` });
+    notify(task.key, `${task.key}: две попытки исполнителя упали (${error}).`, `notify:two-failures:${runId}`);
   };
 
   const holdSlot = (run: RelayRun, task: TaskView) => {
@@ -262,15 +264,8 @@ export function decide(s: ChainSnapshot): Action[] {
     const fail = (why: string) => {
       close(run, "failed", { detail: why });
       if (agent) archive(run, false);
-      const next = run.attempt < 2 ? choose({ role: "reviewer", prefix: task.prefix, attempt: 2, previous: run.presetName }) : null;
-      if (next && launchesLeft > 0) {
-        launchesLeft -= 1;
-        chainWorking += 1;
-        busy.add(task.id);
-        actions.push({ kind: "launchReviewer", taskId: task.id, presetName: next.presetName, why: next.why, attempt: 2, round: reviewRound(task.id), executorWorkspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id) });
-        return;
-      }
-      actions.push({ kind: "ownerAcceptance", taskId: task.id, reason: `агентская проверка не удалась (${why})` });
+      // One retry on the next preset, through the queue (limits apply); the second failure goes to the owner.
+      if (Math.max(failedReviews(task).length + 1, run.attempt) >= 2) actions.push({ kind: "ownerAcceptance", taskId: task.id, reason: `агентская проверка не удалась (${why})` });
     };
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия проверяющего закрыта без вердикта");
@@ -280,7 +275,8 @@ export function decide(s: ChainSnapshot): Action[] {
     if (run.lastTurn === "completed") {
       if (run.nudgeTurns === null) {
         actions.push({ kind: "send", agentId: agent.id, text: VERDICT_REQUEST, onceKey: `verdict-request:${run.id}`, nudgeRunId: run.id, nudgeTurns: run.turns });
-      } else if (run.turns > run.nudgeTurns) {
+      } else if (run.turns > run.nudgeTurns || (run.lastTurnAt && now - Date.parse(run.lastTurnAt) > chain.handoffTimeoutMinutes * MINUTE)) {
+        // A new turn without a verdict, or no new turn at all after the reminder.
         chainWorking -= 1;
         busy.delete(task.id);
         fail("нет вердикта после напоминания");
@@ -327,17 +323,15 @@ export function decide(s: ChainSnapshot): Action[] {
         }
       }
       close(run, "choice", { suggestion: choice.key ?? "нет", reportCommentId: lastOwn?.id ?? null });
-      if (chain.archiveHandoffAgents) archive(run, true);
+      if (chain.archiveHandoffAgents) archive(run, false);
       return;
     }
     const fail = (why: string) => {
       close(run, "failed", { detail: why });
-      if (agent) archive(run, true);
-      const next = run.attempt < 2 ? choose({ role: "handoff", attempt: 2, previous: run.presetName }) : null;
-      if (next && launchesLeft > 0) {
-        launchesLeft -= 1;
-        handoffOpen = true;
-        actions.push({ kind: "launchHandoff", presetName: next.presetName, why: next.why, attempt: 2, reportRunIds: [], planMtime: s.planMtime, retryOfRunId: run.id, refill: refillAsk() });
+      if (agent) archive(run, false);
+      // The retry is launched below with the same limits as a first handoff.
+      if (run.attempt < 2) {
+        handoffRetryOf = run;
         return;
       }
       handoffDone(run, null);
@@ -354,11 +348,24 @@ export function decide(s: ChainSnapshot): Action[] {
       handoffDone(run, lastOwn);
       close(run, "none");
       journal("Передающий закончил без строки «Первой:». Очередь идёт по коду.");
-      if (chain.archiveHandoffAgents) archive(run, true);
+      if (chain.archiveHandoffAgents) archive(run, false);
       return;
     }
     handoffOpen = true;
   };
+
+  // Reviewer runs that failed since the task last went to In Review (launch errors included).
+  const failedReviews = (task: TaskView) => {
+    const since = inReviewSince(task);
+    return (s.taskRuns.get(task.id) ?? []).filter((r) => r.role === "reviewer" && r.outcome === "failed" && r.startedAt >= since);
+  };
+  // A handoff whose first attempt failed (now, or in an earlier pass / before a restart) and was not retried yet.
+  let handoffRetryOf: RelayRun | null = (() => {
+    const runs = (s.taskRuns.get(home.id) ?? []).filter((r) => r.role === "handoff").sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+    const last = runs.at(-1);
+    const openHandoff = s.openRuns.some((r) => r.role === "handoff");
+    return last && !openHandoff && last.outcome === "failed" && last.attempt < 2 ? last : null;
+  })();
 
   const reviewRound = (taskId: string) => allRuns(taskId).filter((r) => r.role === "reviewer" && r.outcome === "returned").length + 1;
 
@@ -448,7 +455,7 @@ export function decide(s: ChainSnapshot): Action[] {
   const hours = inWorkHours(now, chain.workHours);
   const planChanged = chain.planFile !== null && s.planMtime !== null && s.planMtime !== s.state.planMtimeSeen;
   const refillNeeded = refillWanted && refillSeen !== refillFingerprint;
-  const handoffNeeded = s.unhandedReports.length > 0 || planChanged || refillNeeded;
+  const handoffNeeded = s.unhandedReports.length > 0 || planChanged || refillNeeded || handoffRetryOf !== null;
   const blocked = new Set<"hours" | "launches" | "maxAgents">();
   let launched = 0;
   if (handoffNeeded && !handoffOpen) {
@@ -459,21 +466,27 @@ export function decide(s: ChainSnapshot): Action[] {
       launchesLeft -= 1;
       launched += 1;
       handoffOpen = true;
-      const choice = choose({ role: "handoff", attempt: 1 })!;
+      const retry = handoffRetryOf;
+      const choice = choose(retry ? { role: "handoff", attempt: 2, previous: retry.presetName } : { role: "handoff", attempt: 1 })!;
       actions.push({
         kind: "launchHandoff",
         presetName: choice.presetName,
         why: choice.why,
-        attempt: 1,
+        attempt: retry ? 2 : 1,
         reportRunIds: s.unhandedReports.map((r) => r.id),
         planMtime: s.planMtime,
         refill: refillAsk(),
+        ...(retry ? { retryOfRunId: retry.id } : {}),
       });
     }
   }
 
   // ── Queue ────────────────────────────────────────────────────────────
-  const queue = buildQueue(s, { exclude: new Set([...busy, ...touched]), awaitingOwner });
+  const queue = buildQueue(s, { exclude: new Set([...busy, ...touched]), awaitingOwner }).filter((item) => {
+    if (item.kind !== "reviewer" || failedReviews(item.task).length < 2) return true;
+    actions.push({ kind: "ownerAcceptance", taskId: item.task.id, reason: "агентская проверка дважды не удалась" });
+    return false;
+  });
   let firstConsumed = false;
   for (const item of queue) {
     const urgent = item.group === 1;
@@ -492,10 +505,13 @@ export function decide(s: ChainSnapshot): Action[] {
       blocked.add("maxAgents");
       continue;
     }
+    const failed = item.kind === "reviewer" ? failedReviews(item.task) : [];
+    const retry = item.kind === "executor" && item.resume?.reason === "retry";
+    const attempt = item.kind === "reviewer" ? failed.length + 1 : retry ? 2 : 1;
     const choice = choosePreset(
       item.kind === "reviewer"
-        ? { role: "reviewer", prefix: item.task.prefix, attempt: 1, avoidProvider: executorProviderFor(item.task) }
-        : { role: "executor", prefix: item.task.prefix, attempt: 1 },
+        ? { role: "reviewer", prefix: item.task.prefix, attempt, previous: failed.at(-1)?.presetName ?? null, avoidProvider: executorProviderFor(item.task) }
+        : { role: "executor", prefix: item.task.prefix, attempt },
       { chain, presets: s.presets },
     );
     if (choice === "no-project") {
@@ -507,15 +523,16 @@ export function decide(s: ChainSnapshot): Action[] {
       continue;
     }
     if (item.kind === "reviewer") {
-      actions.push({ kind: "launchReviewer", taskId: item.task.id, presetName: choice.presetName, why: choice.why, attempt: 1, round: reviewRound(item.task.id), executorWorkspaceId: executorWorkspace(item.task.id), reportCommentId: executorReport(item.task.id) });
+      actions.push({ kind: "launchReviewer", taskId: item.task.id, presetName: choice.presetName, why: choice.why, attempt, round: reviewRound(item.task.id), executorWorkspaceId: executorWorkspace(item.task.id), reportCommentId: executorReport(item.task.id) });
     } else {
       actions.push({
         kind: "launchExecutor",
         taskId: item.task.id,
         presetName: choice.presetName,
         why: choice.why,
-        attempt: 1,
-        reason: item.resume ? "resume" : "queue",
+        attempt,
+        reason: retry ? "retry" : item.resume ? "resume" : "queue",
+        retryError: retry ? item.resume!.note : null,
         resume: item.resume,
         urgent,
       });
@@ -576,7 +593,8 @@ export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<st
   const reviewed = (task: TaskView) => {
     const since = inReviewSince(task);
     const runs = [...(s.taskRuns.get(task.id) ?? []), ...s.openRuns.filter((r) => r.taskId === task.id)];
-    return runs.some((r) => r.role === "reviewer" && r.startedAt >= since);
+    // A failed review (launch error, crash) is not a review: the queue retries it, twice at most.
+    return runs.some((r) => r.role === "reviewer" && r.startedAt >= since && r.outcome !== "failed");
   };
   const items: QueueItem[] = [];
   for (const task of s.tasks) {
