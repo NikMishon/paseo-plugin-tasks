@@ -72,6 +72,8 @@ export interface ChainSnapshot {
   // Agents at work on other chains' tasks (open runs + other agents), for maxAgents.
   boardWorkingElsewhere: number;
   planMtime: number | null;
+  // Inbox cards the handoff has already looked at (chain.inbox).
+  inboxTriaged: ReadonlySet<string>;
   presets: PresetView[];
   // Current HEAD of the executor workspace, per open reviewer run.
   reviewHeads: ReadonlyMap<string, string | null>;
@@ -105,6 +107,8 @@ export type Action =
       retryOfRunId?: string;
       // Todo below todoMin: the handoff refills from Backlog (§19b).
       refill?: { todo: number; min: number } | null;
+      // Inbox cards to sort into their projects (chain.inbox).
+      inbox?: string[];
     }
   | { kind: "send"; agentId: string; text: string; onceKey: string; nudgeTaskId?: string; nudgeRunId?: string; nudgeTurns?: number }
   | { kind: "notify"; taskKey: string; message: string; onceKey: string }

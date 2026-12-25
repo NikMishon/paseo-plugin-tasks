@@ -378,6 +378,10 @@ export function decide(s: ChainSnapshot): Action[] {
   const refillAsk = () => (refillWanted ? { todo: readyTodo, min: chain.todoMin } : null);
   // A handoff ended: what it saw is now the refill baseline; its Backlog picks go to the feed.
   function handoffDone(run: RelayRun, lastOwn: CommentView | undefined | null) {
+    // Inbox cards it was shown are sorted: moved away, or left to be done in the inbox.
+    for (const card of untriagedInbox(s).filter((t) => t.createdAt <= run.startedAt)) {
+      journal(`Входящие: ${card.key} разобрана, остаётся в ${card.prefix}.`, `inbox:${card.id}`, "note", card.id, run.agentId ?? undefined);
+    }
     if (refillSeen !== refillFingerprint) {
       refillSeen = refillFingerprint;
       actions.push({ kind: "chainState", patch: { refillSeen: refillFingerprint } });
@@ -468,7 +472,8 @@ export function decide(s: ChainSnapshot): Action[] {
   const hours = inWorkHours(now, chain.workHours);
   const planChanged = chain.planFile !== null && s.planMtime !== null && s.planMtime !== s.state.planMtimeSeen;
   const refillNeeded = refillWanted && refillSeen !== refillFingerprint;
-  const handoffNeeded = s.unhandedReports.length > 0 || planChanged || refillNeeded || handoffRetryOf !== null;
+  const inbox = untriagedInbox(s);
+  const handoffNeeded = s.unhandedReports.length > 0 || planChanged || refillNeeded || handoffRetryOf !== null || inbox.length > 0;
   const blocked = new Set<"paused" | "hours" | "launches" | "maxAgents">();
   let launched = 0;
   if (handoffNeeded && !handoffOpen) {
@@ -490,6 +495,7 @@ export function decide(s: ChainSnapshot): Action[] {
         reportRunIds: s.unhandedReports.map((r) => r.id),
         planMtime: s.planMtime,
         refill: refillAsk(),
+        ...(inbox.length > 0 ? { inbox: inbox.map((t) => t.id) } : {}),
         ...(retry ? { retryOfRunId: retry.id } : {}),
       });
     }
@@ -631,7 +637,15 @@ function isBlocked(task: TaskView, has: (task: TaskView, key: LabelKey) => boole
   return task.status === "todo" && (has(task, "waiting") || has(task, "rethink"));
 }
 
+// Todo cards of the inbox project the handoff has not sorted yet.
+function untriagedInbox(s: ChainSnapshot): TaskView[] {
+  const inbox = s.chain.inbox?.toUpperCase();
+  if (!inbox) return [];
+  return s.tasks.filter((t) => t.prefix.toUpperCase() === inbox && t.status === "todo" && t.id !== s.home?.id && !s.inboxTriaged.has(t.id));
+}
+
 export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<string>; awaitingOwner?: ReadonlySet<string> } = {}): QueueItem[] {
+  const unsorted = new Set(untriagedInbox(s).map((t) => t.id));
   const { chain, config } = s;
   const tz = chain.workHours?.timezone ?? "UTC";
   const today = dayKey(s.now, tz);
@@ -648,7 +662,7 @@ export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<st
   };
   const items: QueueItem[] = [];
   for (const task of s.tasks) {
-    if (task.id === s.home?.id || options.exclude?.has(task.id)) continue;
+    if (task.id === s.home?.id || options.exclude?.has(task.id) || unsorted.has(task.id)) continue;
     if (!chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase())) continue;
     if (has(task, "epic")) continue; // epics get a lead in stage 4
     if (task.status === "in_review") {

@@ -26,6 +26,8 @@ const chainSchema = z.object({
   // Fewer ready Todo tasks than this → the handoff refills from Backlog (§19b).
   todoMin: z.number().int().min(0).default(3),
   projects: z.array(z.string().min(1)).min(1),
+  // Inbox project (UNS): its new cards go to the handoff first, to be moved to their project.
+  inbox: z.string().nullable().default(null),
   homeTask: z.string().min(1),
   planFile: z.string().nullable().default(null),
   handoff: z.object({
@@ -79,11 +81,13 @@ const boardSchema = z.object({
   enabled: z.boolean().default(true),
   mode: z.enum(["live", "dry-run"]).default("dry-run"),
   paused: z.boolean().default(false),
-  projects: z.array(z.string().min(1)).min(1),
+  // Default: every project on the board ("*"); a list narrows it.
+  projects: z.array(z.string().min(1)).min(1).default(["*"]),
   concurrency: z.number().int().min(0).default(3),
   maxAgents: z.number().int().min(0).default(4),
   urgentExtra: z.number().int().min(0).default(1),
   todoMin: z.number().int().min(0).default(3),
+  inbox: z.string().nullable().default(null),
   homeTask: z.string().min(1),
   planFile: z.string().nullable().default(null),
   notifyCommand: z.array(z.string()).min(1).nullable().default(null),
@@ -129,7 +133,7 @@ const relaySchema = z.object({
     if (ids.has(chain.id)) ctx.addIssue({ code: "custom", message: `duplicate chain id "${chain.id}"` });
     ids.add(chain.id);
     for (const prefix of chain.projects) {
-      if (!chain.executors[prefix]) {
+      if (!chain.executors[prefix] && !chain.executors["*"]) {
         ctx.addIssue({ code: "custom", message: `chain "${chain.id}": no executor preset for project ${prefix}` });
       }
     }
@@ -139,15 +143,16 @@ const relaySchema = z.object({
 // The board is read into the one-chain shape the relay works with.
 function boardToRelay(board: z.infer<typeof boardSchema>): unknown {
   const { presets } = board;
+  const forProject = (own: z.infer<typeof boardPresetsSchema>["byProject"][string]) => ({
+    preset: own.executor ?? presets.executor,
+    fallbackPreset: own.executor ? (own.executorFallback ?? null) : presets.executorFallback,
+    reviewPresets: own.reviewers ?? presets.reviewers,
+  });
+  // "*" is every project without an entry of its own (server/relay/board.ts).
+  const prefixes = new Set([...board.projects, ...Object.keys(presets.byProject)].map((p) => p.toUpperCase()));
+  prefixes.add("*");
   const executors = Object.fromEntries(
-    board.projects.map((prefix) => {
-      const own = presets.byProject[prefix] ?? presets.byProject[prefix.toUpperCase()] ?? {};
-      return [prefix, {
-        preset: own.executor ?? presets.executor,
-        fallbackPreset: own.executor ? (own.executorFallback ?? null) : presets.executorFallback,
-        reviewPresets: own.reviewers ?? presets.reviewers,
-      }];
-    }),
+    [...prefixes].map((prefix) => [prefix, forProject(prefix === "*" ? {} : presets.byProject[prefix] ?? Object.entries(presets.byProject).find(([k]) => k.toUpperCase() === prefix)?.[1] ?? {})]),
   );
   return {
     version: 1,
@@ -164,6 +169,7 @@ function boardToRelay(board: z.infer<typeof boardSchema>): unknown {
       paused: board.paused,
       concurrency: board.concurrency,
       todoMin: board.todoMin,
+      inbox: board.inbox,
       projects: board.projects,
       homeTask: board.homeTask,
       planFile: board.planFile,

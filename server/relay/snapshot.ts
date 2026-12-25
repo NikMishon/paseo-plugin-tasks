@@ -231,6 +231,9 @@ export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot
     unhandedReports: state.listUnhandedReports(chain.id),
     boardWorkingElsewhere,
     planMtime,
+    inboxTriaged: new Set(
+      tasks.filter((t) => chain.inbox && t.prefix.toUpperCase() === chain.inbox.toUpperCase() && state.seen(`inbox:${t.id}`)).map((t) => t.id),
+    ),
     presets: presetViews(store),
     reviewHeads,
     dryRun: chain.mode === "dry-run",

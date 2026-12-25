@@ -124,6 +124,7 @@ function snap(patch: Partial<ChainSnapshot> & { tasks?: TaskView[]; cfg?: RelayC
     unhandedReports: [],
     boardWorkingElsewhere: 0,
     planMtime: null,
+    inboxTriaged: new Set(),
     presets: [
       { id: "p-dev", name: "Dev", providerId: "claude", fallbackPresetIds: ["p-dev-b"], environmentKind: "new-worktree" },
       { id: "p-dev-b", name: "Dev B", providerId: "codex", fallbackPresetIds: [], environmentKind: "new-worktree" },
@@ -810,5 +811,23 @@ describe("relay: the owner's labels keep agents away (owner-zones)", () => {
       task("PLG-8", { status: "in_review" }),
     ];
     expect(buildQueue(snap({ cfg, tasks })).map((i) => i.task.key)).toEqual(["PLG-8"]);
+  });
+});
+
+describe("relay: the inbox project goes through the handoff (owner 2026-12-26)", () => {
+  const cfg = config({ projects: ["PLG", "UNS"], inbox: "UNS", executors: { PLG: { preset: "Dev" }, UNS: { preset: "Dev" } } });
+
+  it("79: a new inbox card wakes the handoff and waits for it; once sorted it goes to the queue", () => {
+    const card = task("UNS-3");
+    const first = decide(snap({ cfg, tasks: [card] }));
+    expect(of(first, "launchExecutor")).toHaveLength(0);
+    expect(of(first, "launchHandoff")[0]).toMatchObject({ inbox: ["t-UNS-3"] });
+
+    const h = run({ role: "handoff", taskId: "t-PLG-1", startedAt: iso(MIN), lastTurn: "completed", turns: 1, lastMessage: "Первой: нет — входящие разобраны" });
+    const closed = decide(snap({ cfg, tasks: [card], openRuns: [h], live: new Map([[h.agentId!, agent(h.agentId!, "idle")]]) }));
+    expect(of(closed, "journal").find((j) => j.onceKey === "inbox:t-UNS-3")).toMatchObject({ event: "note" });
+
+    const sorted = decide(snap({ cfg, tasks: [card], inboxTriaged: new Set(["t-UNS-3"]) }));
+    expect(of(sorted, "launchExecutor").map((a) => a.taskId)).toEqual(["t-UNS-3"]);
   });
 });
