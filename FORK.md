@@ -55,6 +55,27 @@ relay.json `paused` is only the default). It watches task changes by wrapping me
   (FORK.md)` on the import and the call. Upstream PR candidate. The relay starts every agent
   through `delegate`, so it has no copy of the agent-creation code.
 
+## Epics and subtasks on the board (PLG-25, branch `feat/epic-board`)
+
+Subtasks show on the board in their own status columns with their epic (key and title,
+press opens the epic); the toolbar toggle «Скрыть подзадачи» hides them and is remembered.
+An epic (label `epic`) has a mark, stands at the top of its column and shows the progress of
+its subtasks: «3/7 готово · 1 в работе · 1 на проверке · 1 ждёт владельца» (waits for the
+owner = label `approve`, `owner` or `question`; canceled subtasks are not counted). Needs you
+is unchanged. Code: `client/epic-board.tsx` (hook `useEpicBoard`, `EpicMark`, `EpicLine`,
+`SubtasksToggle`), pure helpers `client/epic-logic.ts`, tests `test/epic-board.test.ts`.
+Upstream PR candidate.
+
+**Merge points in upstream files**, each marked `// fork: epic board (FORK.md)`:
+
+- `shared/settings.ts`: setting `hideSubtasksOnBoard` (default `false`).
+- `client/screen.tsx`: the imports of `./epic-board` and `./epic-logic`; `hideSubtasks` /
+  `setHideSubtasks` before `tasksQuery`, `hideSubtasks` in its query key, and
+  `parentTaskId: null` sent only when subtasks are hidden (upstream always sends it);
+  `useEpicBoard` before `tasksByStatus`, which goes through `pinEpics`; `<SubtasksToggle>`
+  after the sort menu; `<EpicMark>` after the key and `<EpicLine>` after the title on board
+  cards, `<EpicLine>` after the title in list rows.
+
 ## Schema rule
 
 Never add fork columns to `MIGRATIONS` in `server/schema.ts`: its versions are positions in
