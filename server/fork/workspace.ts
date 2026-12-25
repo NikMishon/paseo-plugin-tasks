@@ -49,3 +49,21 @@ export async function liveTaskWorkspace(paseo: PaseoApi, threads: readonly Pick<
   }
   return null;
 }
+
+// The workspace delegate starts the agent in (merge point in server/domain.ts):
+// a directory asked by the relay (the reviewer's own copy, §14.1), else the
+// card's live workspace, else null and delegate creates one as upstream does.
+export async function forkTaskWorkspace(
+  paseo: PaseoApi,
+  threads: readonly Pick<TaskThread, "workspaceId" | "attachedAt">[],
+  input: object,
+  title: string,
+  project: { projectId: string },
+): Promise<{ id: string; handle: Pick<WorkspaceHandle, "agents"> } | null> {
+  const directory = (input as { forkWorkspaceDirectory?: string }).forkWorkspaceDirectory;
+  if (directory) {
+    const created = await paseo.workspaces.create({ title, source: { kind: "directory", path: directory, projectId: project.projectId } });
+    return { id: created.id, handle: created };
+  }
+  return liveTaskWorkspace(paseo, threads);
+}

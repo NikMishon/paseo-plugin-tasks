@@ -1,6 +1,8 @@
 // Fork tests (FORK.md): the relay end to end on a real SQLite store with a
 // fake Paseo daemon (design/README.md §20). Upstream test files stay untouched.
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -41,10 +43,10 @@ function fakePaseo(root: string) {
   const paseo = {
     projects: { list: async () => ({ projects: [{ projectId: "prj_demo", projectDisplayName: "Demo", projectRootPath: root, projectKind: "directory" }] }) },
     workspaces: {
-      create: async () => {
+      create: async (options?: { source?: { kind: string; path?: string } }) => {
         n += 1;
         const id = `ws-${n}`;
-        workspaces.set(id, { kind: "directory", dir: root });
+        workspaces.set(id, { kind: "directory", dir: options?.source?.path ?? root });
         return handle(id);
       },
       ref: (id: string) => handle(id),
@@ -515,6 +517,70 @@ describe("relay flow", () => {
     await relay!.reconcileNow();
     expect(store.tasks.listTasks({ projectId: inbox.id }).filter((t) => t.title.includes("Привязать"))).toHaveLength(1);
     expect(relay!.state.listEvents({ type: "note" }).some((e) => e.text.startsWith("UNS: проект не привязан"))).toBe(true);
+  });
+
+  it("80: the reviewer works in its own copy of the executor's HEAD, nested repositories too; the copy goes after the verdict", async () => {
+    const sh = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+    const commitIn = async (dir: string, file: string, text: string) => {
+      await mkdir(dir, { recursive: true });
+      if (!existsSync(join(dir, ".git"))) sh(dir, "init", "-q");
+      await writeFile(join(dir, file), text);
+      sh(dir, "add", file);
+      sh(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file);
+      return sh(dir, "rev-parse", "HEAD");
+    };
+    await writeFile(join(tempDir, ".gitignore"), "plugins/\nreview-copies/\n*.db*\nrelay.json\n");
+    const head = await commitIn(tempDir, "README.md", "outer v1");
+    await commitIn(join(tempDir, "plugins", "inner"), "code.ts", "inner v1");
+    await mkdir(join(tempDir, "node_modules"), { recursive: true });
+
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    await agentSays(executor.agentId, work.id, "Сделано.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+    await turnEnds(executor.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    const reviewer = fake.created.find((c) => c.prompt.includes("Ты проверяющий"))!;
+    expect(reviewer.workspaceId).not.toBe(executor.workspaceId);
+    const copyDir = fake.workspaces.get(reviewer.workspaceId)!.dir;
+    expect(copyDir.startsWith(join(tempDir, "review-copies"))).toBe(true);
+    expect(sh(copyDir, "rev-parse", "HEAD")).toBe(head);
+    expect(readFileSync(join(copyDir, "plugins", "inner", "code.ts"), "utf8")).toBe("inner v1");
+    expect(existsSync(join(copyDir, "node_modules"))).toBe(true);
+    expect(reviewer.prompt).toContain(`Ты работаешь в своей временной копии ${copyDir}`);
+
+    // What the reviewer writes stays in its copy.
+    await writeFile(join(copyDir, "plugins", "inner", "code.ts"), "reviewer was here");
+    expect(readFileSync(join(tempDir, "plugins", "inner", "code.ts"), "utf8")).toBe("inner v1");
+
+    await agentSays(reviewer.agentId, work.id, "Проверил.\nВердикт: принято");
+    await turnEnds(reviewer.agentId);
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("done");
+    expect(existsSync(copyDir)).toBe(false);
+    expect(fake.archivedWorkspaces).toContain(reviewer.workspaceId);
+    expect(sh(join(tempDir, "plugins", "inner"), "worktree", "list")).not.toContain("review-copies");
+    expect(sh(tempDir, "worktree", "list")).not.toContain("review-copies");
+  });
+
+  it("83: notifyCommand exit 3 is «queued», not «not sent»", async () => {
+    board();
+    await writeConfig();
+    relay = startRelay(server as never, {
+      store, domain, getPaseo: () => fake.paseo as never, intervalMs: 3_600_000, debounceMs: 3_600_000, log: () => {},
+      runCommand: async () => {
+        throw Object.assign(new Error("Command failed: exit 3"), { exitCode: 3 });
+      },
+    });
+    await relay.reconcileNow(); // nothing to do → sleep → one notice to the owner
+    const texts = relay.state.listEvents({}).map((e) => e.text);
+    expect(texts.some((t) => t.startsWith("Уведомление в очереди (PLG-1)"))).toBe(true);
+    expect(texts.some((t) => t.startsWith("Уведомление не ушло"))).toBe(false);
   });
 
   it("74: relay status without relay.json says the relay is off", async () => {

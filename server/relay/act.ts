@@ -3,18 +3,22 @@
 import { execFile } from "node:child_process";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
+import { join } from "node:path";
+import { createReviewCopy, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
 import { describeWorkspace } from "../fork/workspace";
 import type { Preset } from "../types";
 import { labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./config";
 import type { Action, ChainSnapshot } from "./model";
 import { executorInstructions, handoffInstructions, reviewerInstructions } from "./prompts";
-import { RELAY_ACTOR, type EventType, type RelayState } from "./state";
+import { RELAY_ACTOR, type EventType, type RelayRun, type RelayState } from "./state";
 import { buildQueue } from "./decide";
 import { dayKey } from "./time";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
 export const RELAY_AUTHOR = "Эстафета";
+// Exit code of notifyCommand meaning "queued, will be sent" (paseo-telegram send).
+export const NOTIFY_QUEUED = 3;
 const LOCAL_WORKSPACE_KINDS = new Set(["directory", "local_checkout"]);
 
 export interface ActContext {
@@ -33,7 +37,7 @@ export interface ActContext {
 export function runFile(command: string, args: string[], timeoutMs = 70_000): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(command, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024 }, (error, stdout, stderr) => {
-      if (error) reject(new Error(`${error.message}${stderr ? `: ${String(stderr).trim()}` : ""}`));
+      if (error) reject(Object.assign(new Error(`${error.message}${stderr ? `: ${String(stderr).trim()}` : ""}`), { exitCode: typeof error.code === "number" ? error.code : null }));
       else resolve(String(stdout));
     });
   });
@@ -237,6 +241,11 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         if (ctx.runCommand) await ctx.runCommand(command!, args);
         else await runFile(command!, args);
       } catch (error) {
+        // paseo-telegram exit 3: the message is queued and goes out by itself (PLG-3).
+        if ((error as { exitCode?: number | null }).exitCode === NOTIFY_QUEUED) {
+          journal(`Уведомление в очереди (${action.taskKey}): уйдёт само, когда Telegram доступен.`, undefined, { type: "notify" });
+          return false;
+        }
         journal(`Уведомление не ушло (${action.taskKey}): ${(error as Error).message}`, `notify-failed:${chain.id}:${today}:${action.taskKey}`, { type: "error" });
         return false;
       }
@@ -317,19 +326,43 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const ws = action.executorWorkspaceId ? await workspaceDirectory(paseo, action.executorWorkspaceId) : null;
       const headBefore = action.executorWorkspaceId && ws?.directory ? await gitHeadOf(paseo, action.executorWorkspaceId) : null;
       const run = state.insertRun({ chainId: chain.id, role: "reviewer", taskId: current.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, headBefore });
-      const extra = reviewerInstructions({
+      // The reviewer gets its own temporary copy of the executor's work (§14.1).
+      let copy: ReviewCopy | null = null;
+      const source = ws?.directory ?? null;
+      if (source) {
+        try {
+          copy = await createReviewCopy(join(store.dataDir, "review-copies"), source, `${current.key.toLowerCase()}-${run.id.slice(0, 8)}`);
+        } catch (error) {
+          journal(`${current.key}: копию для проверяющего сделать не удалось (${(error as Error).message}), он смотрит рабочее место исполнителя.`, `copy-failed:${run.id}`, { type: "error", taskId: current.id });
+        }
+        if (copy) state.setReviewCopy(run.id, JSON.stringify(copy));
+      }
+      const extra = (copyPath: string | null) => reviewerInstructions({
         chain: chain.id,
         key: current.key,
         skill: config.skills.reviewer,
         round: action.round,
         maxRounds: chain.limits.maxReworks + 1,
         reportCommentId: action.reportCommentId,
-        workspaceDirectory: ws?.directory ?? null,
+        workspaceDirectory: source,
+        copyDirectory: copyPath,
+        copyHead: copyPath ? copy!.head : null,
       });
+      const delegateReviewer = (copyPath: string | null) =>
+        domain.delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra(copyPath), ...(copyPath ? { forkWorkspaceDirectory: copyPath } : {}) } as Parameters<TasksDomain["delegate"]>[0], paseo);
       let started: { threadId: string; workspaceId: string | null };
       try {
-        // The card's live workspace is the executor's: delegate (fork) reuses it.
-        started = await domain.delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra }, paseo);
+        try {
+          started = await delegateReviewer(copy?.path ?? null);
+        } catch (error) {
+          if (!copy) throw error;
+          // Paseo did not take the copy as a workspace: the reviewer reads the executor's place as before.
+          journal(`${current.key}: рабочее место в копии не создалось (${(error as Error).message}), проверяющий запущен в рабочем месте исполнителя.`, `copy-ws-failed:${run.id}`, { type: "error", taskId: current.id });
+          await removeReviewCopy(copy);
+          state.setReviewCopy(run.id, null);
+          copy = null;
+          started = await delegateReviewer(null);
+        }
       } catch (error) {
         state.closeRun(run.id, "failed", { detail: `запуск не удался: ${(error as Error).message}` });
         throw error;
@@ -348,6 +381,12 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       if (action.retryOfRunId) state.moveHandedOff(action.retryOfRunId, run.id);
       state.markHandedOff(action.reportRunIds, run.id);
       if (action.planMtime !== null) state.updateChainState(chain.id, { planMtimeSeen: action.planMtime });
+      if (action.ownerSeen) state.updateChainState(chain.id, { ownerSeen: action.ownerSeen });
+      const replies = (action.ownerReplies ?? []).flatMap((id) => {
+        const comment = store.tasks.getComment(id);
+        const t = comment ? snapshot.tasks.find((x) => x.id === comment.taskId) : undefined;
+        return comment && t ? [{ key: t.key, status: t.status, body: comment.body }] : [];
+      });
       const reports = state.listHandedTo(run.id).map((r) => {
         const t = store.tasks.getTask(r.taskId);
         const body = r.reportCommentId ? store.tasks.getComment(r.reportCommentId)?.body : null;
@@ -366,6 +405,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         queue: buildQueue(snapshot).map((item) => `${item.task.key} (${item.kind === "reviewer" ? "проверка" : `группа ${item.group}`})`),
         journal: home.comments.filter((c) => c.authorName === RELAY_AUTHOR).slice(-5).map((c) => c.body.split("\n")[0]!),
         refill: action.refill ?? null,
+        ownerReplies: replies,
         inbox: (action.inbox ?? []).map((id) => snapshot.tasks.find((t) => t.id === id)).filter((t): t is NonNullable<typeof t> => Boolean(t)).map((t) => `${t.key} · ${t.title}`),
       });
       let started: { threadId: string; workspaceId: string | null };
@@ -392,6 +432,13 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       return archiveCard(action, ctx, journal);
     case "archiveAgent": {
       await paseo.agents.ref(action.agentId).archive();
+      const finished = state.getRun(action.runId);
+      if (finished?.reviewCopy) {
+        // The reviewer's own copy: its workspace and the worktrees go away with it (§14.1).
+        if (finished.workspaceId) await paseo.workspaces.archive(finished.workspaceId).catch(() => null);
+        await cleanReviewCopy(state, finished);
+        return;
+      }
       if (!action.archiveOwnWorkspace || !action.workspaceId) return;
       // Another agent still in it, or a task thread of another task: keep it.
       const othersLive = [...snapshot.live.values()].some((a) => a.workspaceId === action.workspaceId && a.id !== action.agentId);
@@ -407,6 +454,17 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       return;
     }
   }
+}
+
+// Removes a finished reviewer's copy (its worktrees) and forgets it.
+export async function cleanReviewCopy(state: RelayState, run: RelayRun): Promise<void> {
+  if (!run.reviewCopy) return;
+  try {
+    await removeReviewCopy(JSON.parse(run.reviewCopy) as ReviewCopy);
+  } catch {
+    // A broken record: nothing to remove.
+  }
+  state.setReviewCopy(run.id, null);
 }
 
 // Why this preset (choosePreset) and, when delegate swapped it by quota, that too.

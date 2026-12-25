@@ -3,7 +3,7 @@ import { statSync } from "node:fs";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore } from "../domain";
 import type { Project, Task } from "../types";
-import type { ChainConfig, RelayConfig } from "./config";
+import { labelName, type ChainConfig, type RelayConfig } from "./config";
 import type { ChainSnapshot, LiveAgent, PresetView, TaskView } from "./model";
 import type { RelayState } from "./state";
 import { dayKey } from "./time";
@@ -91,7 +91,13 @@ export function chainProjects(store: TasksApiStore, chain: ChainConfig): Project
   return store.tasks.listProjects().filter((p) => wanted.has(p.prefix.toUpperCase()));
 }
 
-function taskView(store: TasksApiStore, task: Task, prefix: string, withComments: boolean): TaskView {
+// Owner replies wake the chain (§10.3): tasks that wait on the owner carry their comments.
+const OWNER_WAIT_LABEL_KEYS = ["question", "owner", "approve"] as const;
+
+function taskView(store: TasksApiStore, task: Task, prefix: string, withComments: boolean, ownerLabels: readonly string[] = []): TaskView {
+  const labels = store.tasks.listLabelsForTask(task.id).map((l) => l.name);
+  const waitsForOwner = task.status === "on_hold" || labels.some((l) => ownerLabels.includes(l));
+  withComments ||= waitsForOwner;
   return {
     id: task.id,
     key: task.key,
@@ -102,7 +108,7 @@ function taskView(store: TasksApiStore, task: Task, prefix: string, withComments
     position: task.position,
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
-    labels: store.tasks.listLabelsForTask(task.id).map((l) => l.name),
+    labels,
     stopped: task.attention === "stopped",
     threads: store.tasks.listTaskThreads(task.id).map((t) => ({
       threadId: t.threadId,
@@ -162,12 +168,13 @@ export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot
   const openRuns = state.listOpenRuns(chain.id);
   const openTaskIds = new Set(openRuns.map((r) => r.taskId));
   const homeKey = chain.homeTask.toUpperCase();
+  const ownerLabels = OWNER_WAIT_LABEL_KEYS.map((key) => labelName(config, key));
 
   const tasks: TaskView[] = [];
   for (const project of projects) {
     for (const task of store.tasks.listTasks({ projectId: project.id })) {
       const withComments = openTaskIds.has(task.id) || task.status === "in_review" || task.key.toUpperCase() === homeKey;
-      tasks.push(taskView(store, task, project.prefix, withComments));
+      tasks.push(taskView(store, task, project.prefix, withComments, ownerLabels));
     }
   }
   let home = tasks.find((t) => t.key.toUpperCase() === homeKey) ?? null;

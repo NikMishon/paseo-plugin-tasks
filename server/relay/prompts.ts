@@ -108,6 +108,9 @@ export interface ReviewerPromptInput {
   maxRounds: number;
   reportCommentId: string | null;
   workspaceDirectory: string | null;
+  // The reviewer's own temporary copy and the HEAD it was cut at (§14.1).
+  copyDirectory?: string | null;
+  copyHead?: string | null;
 }
 
 export function reviewerInstructions(input: ReviewerPromptInput): string {
@@ -116,6 +119,9 @@ export function reviewerInstructions(input: ReviewerPromptInput): string {
     `Круг проверки ${input.round} из ${input.maxRounds}.` +
       (input.reportCommentId ? ` Отчёт исполнителя — комментарий ${input.reportCommentId}.` : " Отчёт исполнителя — последний комментарий агента в задаче.") +
       (input.workspaceDirectory ? ` Рабочее место исполнителя: ${input.workspaceDirectory}.` : ""),
+    input.copyDirectory
+      ? `Ты работаешь в своей временной копии ${input.copyDirectory} — git worktree на HEAD исполнителя ${input.copyHead?.slice(0, 12) ?? ""} (вложенные репозитории — тоже копии на их HEAD). Проверки и тесты запускай здесь. Рабочее место исполнителя только читай: ничего там не правь, не коммить и не переключай ветки. Нужна другая ветка — \`git checkout --detach <ветка>\` в копии. Незакоммиченного исполнителя в копии нет. Копия удаляется после проверки.`
+      : "Своей копии нет: рабочее место исполнителя только читай — ничего не правь и не коммить.",
     "Код читает последнюю строку твоего комментария: `Вердикт: принято`, `Вердикт: вернуть` или `Вердикт: приёмка владельца — почему`.",
   ].join("\n");
 }
@@ -134,6 +140,8 @@ export interface HandoffPromptInput {
   refill?: { todo: number; min: number } | null;
   // Inbox cards (key · title) to sort into their projects.
   inbox?: readonly string[];
+  // New owner comments on tasks that wait on the owner and in the home task (§10.3).
+  ownerReplies?: readonly { key: string; status: string; body: string }[];
 }
 
 export function handoffInstructions(input: HandoffPromptInput): string {
@@ -150,6 +158,9 @@ export function handoffInstructions(input: HandoffPromptInput): string {
     section("Последние записи журнала", input.journal),
     ...(input.refill
       ? [`Пополнение: в Todo ${input.refill.todo} из ${input.refill.min} (todoMin). Перенеси из Backlog самые важные по плану и приоритетам, задачи с меткой later не трогай.`]
+      : []),
+    ...(input.ownerReplies && input.ownerReplies.length > 0
+      ? [`Владелец ответил (разбери по навыку, шаг «Ответы владельца»):\n${input.ownerReplies.map((r) => `### ${r.key} (${r.status})\n${r.body}`).join("\n\n")}`]
       : []),
     ...(input.inbox && input.inbox.length > 0
       ? [`${section("Входящие: разбери каждую — перенеси в подходящий проект доски (`paseo-tasks move KEY --project P`, ключ сменится), а если подходящего нет, оставь во входящих: её выполнит исполнитель в рабочем месте входящих", input.inbox)}`]

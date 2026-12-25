@@ -32,7 +32,7 @@ import {
   type ProviderUsageEntry,
 } from "./provider-quota";
 import { mergeUsage, readZerosubUsage } from "./zerosub-usage";
-import { liveTaskWorkspace } from "./fork/workspace"; // fork: one workspace per card (FORK.md)
+import { forkTaskWorkspace } from "./fork/workspace"; // fork: one workspace per card (FORK.md)
 import {
   AttachmentReferencedError,
   deleteAttachmentById,
@@ -1781,7 +1781,7 @@ export function createDomainHandlers(
       const dispatchedAt = new Date().toISOString();
 
       // fork: one workspace per card (FORK.md) — reuse the task's live workspace.
-      const reused = await liveTaskWorkspace(paseo, store.tasks.listTaskThreads(task.id));
+      const reused = await forkTaskWorkspace(paseo, store.tasks.listTaskThreads(task.id), input, title, targetProject);
       const workspace = reused ? { id: reused.id, agents: reused.handle.agents } : await paseo.workspaces.create({
         title,
         source: useWorktree
