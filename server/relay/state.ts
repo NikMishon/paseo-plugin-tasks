@@ -47,8 +47,10 @@ export interface RelayRun {
   handedOffTo: string | null;
   // Reviewer's own temporary copy (JSON of ReviewCopy), removed when the run is over (§14.1).
   reviewCopy: string | null;
-  // Where headBefore was read: the executor's folder and branch (JSON), so a reviewer
-  // working in its own copy is checked against the executor's branch, not the copy (§14.1).
+  // Where headBefore was read (JSON). With a reviewer copy: {"copy": [[worktree, head], …]} and
+  // headBefore counts the code-writing moves of each worktree's HEAD (commits by the reviewer);
+  // a commit by another agent in the shared project folder does not count (PLG-28). Without a
+  // copy: the executor's folder and branch {"dir", "branch"}, headBefore its tip (§14.1).
   headRef: string | null;
 }
 
@@ -405,6 +407,11 @@ export function createRelayState(db: PluginDatabase) {
     db.prepare("UPDATE relay_runs SET review_copy = ? WHERE id = ?").run(copy, runId);
   }
 
+  // What the "reviewer changed the code" guard compares (PLG-28): set once the copy exists.
+  function setRunHead(runId: string, headBefore: string | null, headRef: string | null): void {
+    db.prepare("UPDATE relay_runs SET head_before = ?, head_ref = ? WHERE id = ?").run(headBefore, headRef, runId);
+  }
+
   // Finished runs whose reviewer copy is still on disk.
   function listLeftoverReviewCopies(): RelayRun[] {
     return db.prepare<[], RunRow>("SELECT * FROM relay_runs WHERE review_copy IS NOT NULL AND ended_at IS NOT NULL").all().map(fromRow);
@@ -480,6 +487,7 @@ export function createRelayState(db: PluginDatabase) {
   return {
     insertRun,
     setReviewCopy,
+    setRunHead,
     listLeftoverReviewCopies,
     getRun,
     listOpenRuns,

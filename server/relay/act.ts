@@ -4,7 +4,7 @@ import { execFile } from "node:child_process";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
-import { createReviewCopy, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
+import { copyHeads, createReviewCopy, findReviewTargets, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
 import { putNotice } from "./outbox";
 import { loadLiveAgents } from "./snapshot";
 import { describeWorkspace } from "../fork/workspace";
@@ -56,9 +56,31 @@ export async function executorHeadRef(dir: string): Promise<{ head: string; ref:
   }
 }
 
+// Reflog subjects of HEAD that write code: the reviewer committed (merged, cherry-picked…) in its copy.
+const WRITES = /^(commit|merge|cherry-pick|revert|rebase|am|pull)\b/;
+
+// The guard value of a reviewer copy (PLG-28): how many code-writing moves each of its worktrees'
+// HEAD made. Checking out another commit in the copy is allowed and does not count; a commit does.
+// null: a worktree is gone, nothing to compare.
+export async function copyFingerprint(paths: readonly string[]): Promise<string | null> {
+  const counts: number[] = [];
+  for (const path of paths) {
+    let log: string;
+    try {
+      log = await runFile("git", ["-C", path, "reflog", "show", "--format=%gs", "HEAD"], 15_000);
+    } catch {
+      return null;
+    }
+    counts.push(log.split("\n").filter((line) => WRITES.test(line.trim())).length);
+  }
+  return `writes:${counts.join(",")}`;
+}
+
 export async function headOfRun(paseo: PaseoApi, run: RelayRun): Promise<string | null> {
   if (run.headRef) {
-    const { dir, branch } = JSON.parse(run.headRef) as { dir: string; branch: string | null };
+    const parsed = JSON.parse(run.headRef) as { dir: string; branch: string | null } | { copy: [string, string][] };
+    if ("copy" in parsed) return copyFingerprint(parsed.copy.map(([path]) => path));
+    const { dir, branch } = parsed;
     try {
       return (await runFile("git", ["-C", dir, "rev-parse", "--verify", "-q", branch ? `refs/heads/${branch}` : "HEAD"], 15_000)).trim() || null;
     } catch {
@@ -336,16 +358,25 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       const ws = action.executorWorkspaceId ? await workspaceDirectory(paseo, action.executorWorkspaceId) : null;
       const headAt = ws?.directory ? await executorHeadRef(ws.directory) : null;
       const run = state.insertRun({ chainId: chain.id, role: "reviewer", taskId: current.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, headBefore: headAt?.head ?? null, headRef: headAt?.ref ?? null });
-      // The reviewer gets its own temporary copy of the executor's work (§14.1).
+      // The reviewer gets its own temporary copy of the executor's work (§14.1), cut at the
+      // repositories and commits the executor named in its reports (PLG-28).
       let copy: ReviewCopy | null = null;
       const source = ws?.directory ?? null;
       if (source) {
         try {
-          copy = await createReviewCopy(join(store.dataDir, "review-copies"), source, `${current.key.toLowerCase()}-${run.id.slice(0, 8)}`);
+          const targets = await findReviewTargets(source, executorReports(store, state, current.id, action.reportCommentId));
+          copy = await createReviewCopy(join(store.dataDir, "review-copies"), source, `${current.key.toLowerCase()}-${run.id.slice(0, 8)}`, targets);
         } catch (error) {
           journal(`${current.key}: копию для проверяющего сделать не удалось (${(error as Error).message}), он смотрит рабочее место исполнителя.`, `copy-failed:${run.id}`, { type: "error", taskId: current.id });
         }
-        if (copy) state.setReviewCopy(run.id, JSON.stringify(copy));
+        if (copy) {
+          state.setReviewCopy(run.id, JSON.stringify(copy));
+          // The guard watches the reviewer's own commits in the copy, not the shared project folder
+          // another agent may commit to (PLG-28).
+          const heads = copyHeads(copy);
+          const before = heads.length > 0 ? await copyFingerprint(heads.map(([path]) => path)) : null;
+          if (before) state.setRunHead(run.id, before, JSON.stringify({ copy: heads }));
+        }
       }
       const extra = (copyPath: string | null) => reviewerInstructions({
         chain: chain.id,
@@ -357,6 +388,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         workspaceDirectory: source,
         copyDirectory: copyPath,
         copyHead: copyPath ? copy!.head : null,
+        copyRepos: copyPath ? copy!.repos ?? null : null,
       });
       const delegateReviewer = (copyPath: string | null) =>
         domain.delegate({ taskId: current.id, presetId: preset.id, extraInstructions: extra(copyPath), ...(copyPath ? { forkWorkspaceDirectory: copyPath } : {}) } as Parameters<TasksDomain["delegate"]>[0], paseo);
@@ -370,6 +402,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
           journal(`${current.key}: рабочее место в копии не создалось (${(error as Error).message}), проверяющий запущен в рабочем месте исполнителя.`, `copy-ws-failed:${run.id}`, { type: "error", taskId: current.id });
           await removeReviewCopy(copy);
           state.setReviewCopy(run.id, null);
+          state.setRunHead(run.id, headAt?.head ?? null, headAt?.ref ?? null);
           copy = null;
           started = await delegateReviewer(null);
         }
@@ -464,6 +497,18 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       return;
     }
   }
+}
+
+// The executor's reports on the task, oldest first, the one the reviewer is pointed at last:
+// where findReviewTargets looks for repositories and commits (PLG-28).
+export function executorReports(store: TasksApiStore, state: RelayState, taskId: string, reportCommentId: string | null): string {
+  const ids = state.listRunsForTask(taskId).filter((r) => r.role === "executor" && r.reportCommentId).map((r) => r.reportCommentId!);
+  if (reportCommentId) ids.push(reportCommentId);
+  const bodies = [...new Set(ids)].map((id) => store.tasks.getComment(id)?.body ?? "").filter(Boolean);
+  if (bodies.length > 0) return bodies.join("\n\n");
+  // No report recorded: the last agent comment that is not the relay's.
+  const last = store.tasks.listComments(taskId).filter((c) => c.kind === "agent" && c.authorName !== RELAY_AUTHOR).at(-1);
+  return last?.body ?? "";
 }
 
 // Removes a finished reviewer's copy (its worktrees) and forgets it.
