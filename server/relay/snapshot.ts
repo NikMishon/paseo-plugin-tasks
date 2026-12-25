@@ -10,30 +10,58 @@ import { dayKey } from "./time";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
+type RawAgent = {
+  id: string;
+  status: string;
+  provider?: string | null;
+  workspaceId?: string | null;
+  updatedAt: string;
+  archivedAt?: string | null;
+  pendingPermissions?: readonly { id?: string }[] | null;
+};
+
+function toLive(agent: RawAgent): LiveAgent {
+  return {
+    id: agent.id,
+    status: agent.status,
+    pendingPermissionIds: (agent.pendingPermissions ?? []).map((p, i) => p.id ?? `${agent.id}:${i}`),
+    provider: agent.provider ?? null,
+    workspaceId: agent.workspaceId ?? null,
+    updatedAt: agent.updatedAt,
+  };
+}
+
+const PAGE = 200;
+
+// Every page of the agent list; archived and closed agents count as gone.
 export async function loadLiveAgents(paseo: PaseoApi): Promise<Map<string, LiveAgent>> {
-  const { entries } = await paseo.agents.list();
   const live = new Map<string, LiveAgent>();
-  for (const entry of entries) {
-    const agent = entry.agent as {
-      id: string;
-      status: string;
-      provider?: string | null;
-      workspaceId?: string | null;
-      updatedAt: string;
-      archivedAt?: string | null;
-      pendingPermissions?: readonly { id?: string }[] | null;
-    };
-    if (agent.archivedAt) continue;
-    live.set(agent.id, {
-      id: agent.id,
-      status: agent.status,
-      pendingPermissionIds: (agent.pendingPermissions ?? []).map((p, i) => p.id ?? `${agent.id}:${i}`),
-      provider: agent.provider ?? null,
-      workspaceId: agent.workspaceId ?? null,
-      updatedAt: agent.updatedAt,
-    });
+  let cursor: string | undefined;
+  for (let page = 0; page < 50; page += 1) {
+    const result = await paseo.agents.list(cursor ? { page: { limit: PAGE, cursor } } : { page: { limit: PAGE } });
+    for (const entry of result.entries) {
+      const agent = entry.agent as RawAgent;
+      if (!agent.archivedAt && agent.status !== "closed") live.set(agent.id, toLive(agent));
+    }
+    const info = result.pageInfo as { hasMore?: boolean; nextCursor?: string | null } | undefined;
+    if (!info?.hasMore || !info.nextCursor) break;
+    cursor = info.nextCursor;
   }
   return live;
+}
+
+// An agent of an open run missing from the list is asked for directly before
+// the run is taken as ended: a gap in the list must not free its slot.
+export async function confirmRunAgents(paseo: PaseoApi, live: Map<string, LiveAgent>, agentIds: readonly string[]): Promise<void> {
+  for (const id of agentIds) {
+    if (live.has(id)) continue;
+    try {
+      const found = (await paseo.agents.ref(id).refresh())?.agent as RawAgent | undefined;
+      if (found && !found.archivedAt && found.status !== "closed") live.set(id, toLive(found));
+    } catch {
+      // Unknown agent: it is gone.
+    }
+  }
 }
 
 export function chainProjects(store: TasksApiStore, chain: ChainConfig): Project[] {

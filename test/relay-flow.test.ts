@@ -1,0 +1,383 @@
+// Fork tests (FORK.md): the relay end to end on a real SQLite store with a
+// fake Paseo daemon (design/README.md §20). Upstream test files stay untouched.
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createApiStore, createDomainHandlers, type TasksApiStore, type TasksDomain } from "../server/domain";
+import { startRelay, watchDomain, type RelayHandle } from "../server/relay";
+import { RELAY_AUTHOR } from "../server/relay/act";
+import { confirmRunAgents, loadLiveAgents } from "../server/relay/snapshot";
+import { openTasksDatabase } from "../server/sqlite";
+
+type Agent = { id: string; status: string; provider: string; workspaceId: string; updatedAt: string; archivedAt: string | null; pendingPermissions: { id: string }[] };
+
+function fakePaseo(root: string) {
+  const agents = new Map<string, Agent>();
+  const workspaces = new Map<string, { kind: string; dir: string }>();
+  const created: { agentId: string; workspaceId: string; prompt: string; provider: string }[] = [];
+  const sent: [string, string][] = [];
+  const archivedAgents: string[] = [];
+  const archivedWorkspaces: string[] = [];
+  let n = 0;
+  const handle = (id: string) => ({
+    id,
+    refresh: async () => {
+      const ws = workspaces.get(id);
+      return ws ? { id, workspaceDirectory: ws.dir, projectRootPath: root, workspaceKind: ws.kind, archivingAt: null, status: "active" } : null;
+    },
+    agents: {
+      create: async (options: { prompt: string; config: { provider: string } }) => {
+        n += 1;
+        const agentId = `agent-${n}`;
+        agents.set(agentId, { id: agentId, status: "running", provider: options.config.provider.split("/")[0]!, workspaceId: id, updatedAt: new Date().toISOString(), archivedAt: null, pendingPermissions: [] });
+        created.push({ agentId, workspaceId: id, prompt: options.prompt, provider: options.config.provider });
+        return { id: agentId, timeline: { append: async () => ({}) } };
+      },
+    },
+  });
+  const paseo = {
+    projects: { list: async () => ({ projects: [{ projectId: "prj_demo", projectDisplayName: "Demo", projectRootPath: root, projectKind: "directory" }] }) },
+    workspaces: {
+      create: async () => {
+        n += 1;
+        const id = `ws-${n}`;
+        workspaces.set(id, { kind: "directory", dir: root });
+        return handle(id);
+      },
+      ref: (id: string) => handle(id),
+      archive: async (id: string) => {
+        archivedWorkspaces.push(id);
+        return { requestId: "r", workspaceId: id, archivedAt: new Date().toISOString(), error: null };
+      },
+    },
+    agents: {
+      list: async () => ({ entries: [...agents.values()].map((agent) => ({ agent })) }),
+      ref: (id: string) => ({
+        send: async (text: string) => void sent.push([id, text]),
+        archive: async () => {
+          const agent = agents.get(id);
+          if (agent) agent.archivedAt = new Date().toISOString();
+          archivedAgents.push(id);
+          return { archivedAt: new Date().toISOString() };
+        },
+      }),
+    },
+    providers: {},
+  };
+  return { paseo, agents, workspaces, created, sent, archivedAgents, archivedWorkspaces };
+}
+
+function fakeServer(getPaseo: () => unknown) {
+  const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
+  return {
+    on(name: string, handler: (event: unknown, ctx: unknown) => unknown) {
+      handlers.set(name, [...(handlers.get(name) ?? []), handler]);
+      return () => handlers.set(name, (handlers.get(name) ?? []).filter((h) => h !== handler));
+    },
+    async fire(name: string, event: unknown) {
+      for (const handler of handlers.get(name) ?? []) await handler(event, { paseo: getPaseo() });
+    },
+    count: (name: string) => (handlers.get(name) ?? []).length,
+  };
+}
+
+describe("relay flow", () => {
+  let tempDir: string;
+  let store: TasksApiStore;
+  let domain: TasksDomain;
+  let fake: ReturnType<typeof fakePaseo>;
+  let server: ReturnType<typeof fakeServer>;
+  let relay: RelayHandle | null;
+  let notices: string[][];
+  let previousHome: string | undefined;
+
+  beforeEach(async () => {
+    tempDir = await mkdtemp(join(tmpdir(), "tasks-relay-"));
+    previousHome = process.env.PASEO_HOME;
+    process.env.PASEO_HOME = tempDir;
+    store = createApiStore(openTasksDatabase(join(tempDir, "tasks.db")), tempDir);
+    domain = createDomainHandlers(store, () => null);
+    fake = fakePaseo(tempDir);
+    server = fakeServer(() => fake.paseo);
+    notices = [];
+    relay = null;
+  });
+
+  afterEach(async () => {
+    relay?.stop();
+    if (previousHome === undefined) delete process.env.PASEO_HOME;
+    else process.env.PASEO_HOME = previousHome;
+    store.db.close();
+    await rm(tempDir, { recursive: true, force: true });
+  });
+
+  const preset = (name: string, providerId: string) =>
+    domain.createPreset({ name, providerId, modelId: providerId === "codex" ? "gpt-6" : "claude-opus-5-5", reasoningLevel: "high", permissionMode: "auto" }).preset;
+
+  function board() {
+    const project = domain.createProject({ name: "Factory", prefix: "PLG", color: "blue", linkedBbProjectId: "prj_demo" }).project;
+    const make = (title: string, status: "todo" | "on_hold" | "in_review" = "todo", priority: "none" | "high" = "none") => {
+      const created = domain.createTask({ projectId: project.id, title, status, priority });
+      if (!created.ok) throw new Error("task");
+      return created.task;
+    };
+    const home = make("Home", "on_hold");
+    preset("Dev", "claude");
+    preset("Review Codex", "codex");
+    preset("Handoff", "claude");
+    return { project, home, make };
+  }
+
+  async function writeConfig(chain: Record<string, unknown> = {}, top: Record<string, unknown> = {}) {
+    await writeFile(
+      join(tempDir, "relay.json"),
+      `// relay settings\n${JSON.stringify({
+        version: 1,
+        notifyCommand: ["notify", "{taskKey}", "{message}"],
+        ...top,
+        chains: [
+          {
+            id: "factory",
+            mode: "live",
+            projects: ["PLG"],
+            homeTask: "PLG-1",
+            handoff: { preset: "Handoff" },
+            executors: { PLG: { preset: "Dev", reviewPresets: ["Review Codex"] } },
+            ...chain,
+          },
+        ],
+      })}`,
+    );
+  }
+
+  function start() {
+    relay = startRelay(server as never, {
+      store,
+      domain,
+      getPaseo: () => fake.paseo as never,
+      intervalMs: 3_600_000,
+      debounceMs: 3_600_000,
+      runCommand: async (command, args) => void notices.push([command, ...args]),
+      log: () => {},
+    });
+    return relay;
+  }
+
+  const agentSays = async (agentId: string, taskId: string, body: string) => {
+    await domain.createComment({ taskId, body, notify: false, kind: "agent", authorName: `agent (${agentId})`, threadId: agentId });
+  };
+  const turnEnds = async (agentId: string, text: string | null = null, kind: "completed" | "failed" = "completed") => {
+    const agent = fake.agents.get(agentId)!;
+    agent.status = "idle";
+    await server.fire("agent.turn_ended", {
+      agent: { id: agentId, workspaceId: agent.workspaceId, parentAgentId: null, provider: agent.provider, cwd: tempDir, title: null },
+      turnId: "t",
+      outcome: kind === "failed" ? { kind, error: { message: "quota" } } : { kind },
+      timeline: text ? [{ type: "assistant_message", text }] : [],
+    });
+  };
+  const relayComments = (taskId: string) => store.tasks.listComments(taskId).filter((c) => c.authorName === RELAY_AUTHOR).map((c) => c.body);
+
+  it("does nothing without relay.json, and nothing with a broken one", async () => {
+    const { make } = board();
+    make("Work");
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    await start().reconcileNow();
+    expect(fake.created).toHaveLength(0);
+    await writeFile(join(tempDir, "relay.json"), "{ not json");
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(0);
+    expect(errors).toHaveBeenCalledTimes(1);
+    errors.mockRestore();
+  });
+
+  it("1, 15, 26, 27, 54, 10: executor → reviewer and handoff → Done → sleep, one agent per step", async () => {
+    const { home, make } = board();
+    const work = make("Work", "todo", "high");
+    await writeConfig();
+    start();
+
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(1);
+    const executor = fake.created[0]!;
+    expect(executor.prompt).toContain("Задача PLG-2, эстафета «factory». Работай по навыку `relay-executor`.");
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+    // 15: the same facts twice start nobody new.
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(1);
+
+    await agentSays(executor.agentId, work.id, "Сделано, тесты 12/12.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+    await turnEnds(executor.agentId);
+    await relay!.reconcileNow(); // closes the run
+    await relay!.reconcileNow(); // reviewer + handoff
+    expect(fake.created).toHaveLength(3);
+    const reviewer = fake.created.find((c) => c.prompt.includes("Ты проверяющий"));
+    const handoff = fake.created.find((c) => c.prompt.includes("Ты передающий"));
+    expect(reviewer!.workspaceId).toBe(executor.workspaceId);
+    expect(reviewer!.provider).toBe("codex/gpt-6");
+    expect(reviewer!.prompt).toContain("Круг проверки 1 из 3");
+    expect(handoff!.workspaceId).not.toBe(executor.workspaceId);
+    expect(handoff!.prompt).toContain("Ты передающий эстафеты «factory»");
+    expect(handoff!.prompt).toContain("Сделано, тесты 12/12.");
+    expect(store.tasks.listTaskThreads(home.id).map((t) => t.threadId)).toContain(handoff!.agentId);
+    expect(store.tasks.getTask(home.id)?.status).toBe("on_hold");
+
+    await agentSays(reviewer!.agentId, work.id, "Прогнал тесты 12/12, критерии выполнены.\nВердикт: принято");
+    await turnEnds(reviewer!.agentId);
+    await turnEnds(handoff!.agentId, "Посмотрел план.\nПервой: нет — новых задач нет");
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("done");
+    expect(fake.archivedAgents).toEqual(expect.arrayContaining([reviewer!.agentId, handoff!.agentId]));
+    // 54: the handoff's own local workspace goes too; the executor's stays.
+    expect(fake.archivedWorkspaces).toContain(handoff!.workspaceId);
+    expect(fake.archivedWorkspaces).not.toContain(executor.workspaceId);
+
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(notices.filter((n) => n[2]!.includes("цепочка спит"))).toEqual([["notify", "PLG-1", expect.stringContaining("factory: работы нет")]]);
+    expect(relayComments(home.id).some((b) => b.startsWith("Запущен «Dev» на PLG-2"))).toBe(true);
+    expect(fake.created).toHaveLength(3);
+  });
+
+  it("28: «вернуть» → the next executor continues in the same workspace", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    await agentSays(executor.agentId, work.id, "Готово.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+    await turnEnds(executor.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    const reviewer = fake.created.find((c) => c.provider.startsWith("codex"))!;
+    await agentSays(reviewer.agentId, work.id, "- нет теста на пустой ввод\nВердикт: вернуть");
+    await turnEnds(reviewer.agentId);
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("todo");
+    expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).toEqual(["rework"]);
+    // The handoff is still at work: wait for it, then the continuation starts.
+    const handoff = fake.created.find((c) => c.agentId !== executor.agentId && c.agentId !== reviewer.agentId)!;
+    await turnEnds(handoff.agentId, "Первой: нет");
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    const again = fake.created.at(-1)!;
+    expect(again.agentId).not.toBe(executor.agentId);
+    expect(again.workspaceId).toBe(executor.workspaceId);
+    expect(again.prompt).toContain("Продолжение: проверяющий вернул задачу на доработку.");
+    expect(again.prompt).toContain("продолжи ветку");
+    expect(relay!.state.listResumes()).toHaveLength(0);
+  });
+
+  it("3, 4: one notice per permission request; a failed turn retries once", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    fake.agents.get(executor.agentId)!.pendingPermissions = [{ id: "perm-7" }];
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(notices.filter((n) => n[2]!.includes("разрешения"))).toHaveLength(1);
+    fake.agents.get(executor.agentId)!.pendingPermissions = [];
+    await turnEnds(executor.agentId, null, "failed");
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(2);
+    expect(fake.created[1]!.prompt).toContain("Это повтор: прошлая попытка упала с ошибкой «quota»");
+    expect(store.tasks.getTask(work.id)?.status).toBe("in_progress");
+  });
+
+  it("dry-run: nothing starts, the journal says what would happen once a day", async () => {
+    const { home, make } = board();
+    make("Work");
+    await writeConfig({ mode: "dry-run" });
+    start();
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(0);
+    const lines = relayComments(home.id).filter((b) => b.includes("запустить исполнителя «Dev» на PLG-2"));
+    expect(lines).toEqual(["[dry-run] было бы: запустить исполнителя «Dev» на PLG-2 (queue)"]);
+    expect(notices).toHaveLength(0);
+  });
+
+  it("26b: without review presets In Review goes to the owner with approve; «да» closes it", async () => {
+    const { make } = board();
+    const work = make("Ready", "in_review");
+    await writeConfig({ executors: { PLG: { preset: "Dev", reviewPresets: [] } } });
+    start();
+    await relay!.reconcileNow();
+    expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).toEqual(["approve"]);
+    expect(notices.filter((n) => n[2]!.includes("ждёт вашей приёмки"))).toHaveLength(1);
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(0);
+    await domain.createComment({ taskId: work.id, body: "Да, принято", notify: false });
+    await relay!.reconcileNow();
+    expect(store.tasks.getTask(work.id)?.status).toBe("done");
+    expect(store.tasks.listLabelsForTask(work.id)).toHaveLength(0);
+  });
+
+  it("listens to events and stops cleanly", () => {
+    board();
+    start();
+    expect(server.count("agent.turn_ended")).toBe(1);
+    relay!.stop();
+    expect(server.count("agent.turn_ended")).toBe(0);
+    relay = null;
+  });
+});
+
+describe("relay: live agents", () => {
+  it("reads every page, skips archived and closed, and confirms a run's agent missing from the list", async () => {
+    const pages = [
+      { entries: [{ agent: { id: "a1", status: "running", updatedAt: "x" } }, { agent: { id: "old", status: "idle", updatedAt: "x", archivedAt: "y" } }], pageInfo: { hasMore: true, nextCursor: "c2" } },
+      { entries: [{ agent: { id: "a2", status: "closed", updatedAt: "x" } }], pageInfo: { hasMore: false, nextCursor: null } },
+    ];
+    const asked: unknown[] = [];
+    const paseo = {
+      agents: {
+        list: async (options: unknown) => {
+          asked.push(options);
+          return pages[asked.length - 1]!;
+        },
+        ref: (id: string) => ({ refresh: async () => (id === "a3" ? { agent: { id, status: "idle", updatedAt: "x", pendingPermissions: [{ id: "p" }] } } : null) }),
+      },
+    };
+    const live = await loadLiveAgents(paseo as never);
+    expect([...live.keys()]).toEqual(["a1"]);
+    expect(asked).toEqual([{ page: { limit: 200 } }, { page: { limit: 200, cursor: "c2" } }]);
+    await confirmRunAgents(paseo as never, live, ["a1", "a3", "gone"]);
+    expect([...live.keys()]).toEqual(["a1", "a3"]);
+    expect(live.get("a3")!.pendingPermissionIds).toEqual(["p"]);
+  });
+});
+
+describe("relay: watching the domain", () => {
+  it("returns results and errors of the original unchanged and queues a reconcile", async () => {
+    const calls: string[] = [];
+    const domain = {
+      updateTask: (input: { taskId: string }) => ({ ok: true, id: input.taskId }),
+      createComment: async () => {
+        throw new Error("boom");
+      },
+      boardMove: () => {
+        throw new Error("sync boom");
+      },
+      listTasks: () => "untouched",
+    };
+    const unwatch = watchDomain(domain as never, () => calls.push("change"));
+    expect(domain.updateTask({ taskId: "x" })).toEqual({ ok: true, id: "x" });
+    await expect(domain.createComment()).rejects.toThrow("boom");
+    expect(() => domain.boardMove()).toThrow("sync boom");
+    expect(domain.listTasks()).toBe("untouched");
+    await Promise.resolve();
+    expect(calls).toHaveLength(3);
+    unwatch();
+    domain.updateTask({ taskId: "y" });
+    expect(calls).toHaveLength(3);
+  });
+});
