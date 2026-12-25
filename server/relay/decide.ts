@@ -4,7 +4,7 @@ import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/co
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, type LabelKey } from "./config";
 import type { Action, ChainSnapshot, CommentView, TaskView } from "./model";
-import { isOwnerYes, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
+import { isOwnerYes, ownerAnswerFor, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
 export { nextReviewPreset, pickReviewPreset } from "./choose";
@@ -140,6 +140,15 @@ export function decide(s: ChainSnapshot): Action[] {
     if (!task) return close(run, "canceled", { detail: "задача удалена" });
     const agent = run.agentId ? s.live.get(run.agentId) : undefined;
     const report = () => reportFields(run, task);
+    // The status changed, but the agent is still in its turn (or waits for a permission): it may
+    // still write in its folder. The run stays open and keeps its place and the shared folder
+    // until the turn ends; the close comes on a later pass (after a restart too: the run is in SQLite).
+    const stillAtWork = () => {
+      if (!agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0)) return false;
+      holdSlot(run, task);
+      notifyPermissions(task, agent.pendingPermissionIds);
+      return true;
+    };
     switch (task.status) {
       case "done": {
         const change = lastStatusChange(task, "done");
@@ -153,19 +162,25 @@ export function decide(s: ChainSnapshot): Action[] {
             body: "Эстафета: Done ставит проверяющий. Задача возвращена в In Review, проверка запустится сама.",
           });
         }
+        if (stillAtWork()) return;
         return close(run, "reported", report());
       }
       case "in_review":
+        if (stillAtWork()) return;
         return close(run, "reported", report());
       case "canceled":
+        if (stillAtWork()) return;
         return close(run, "canceled", { detail: "задачу отменили" });
       case "on_hold":
+        if (stillAtWork()) return;
         return close(run, has(task, "question") ? "question" : "waiting", report());
       case "todo":
+        if (stillAtWork()) return;
         // Waits for another task (§15): blocked tasks stay in Todo; stage 1 marks them with `waiting`.
         if (blockedInTodo(task)) return close(run, "waiting", report());
         return close(run, "canceled", { detail: `задачу вернули в ${STATUS_LABELS[task.status]}` });
       case "backlog":
+        if (stillAtWork()) return;
         return close(run, "canceled", { detail: `задачу вернули в ${STATUS_LABELS[task.status]}` });
     }
     // In Progress.
@@ -424,14 +439,15 @@ export function decide(s: ChainSnapshot): Action[] {
     const lastReview = (s.taskRuns.get(task.id) ?? []).filter((r) => r.role === "reviewer" && r.endedAt).at(-1);
     if (!lastReview || lastReview.outcome !== "owner" || lastReview.startedAt < since) continue;
     awaitingOwner.add(task.id);
-    const reply = task.comments.find((c) => isOwnerComment(c) && c.createdAt > lastReview.endedAt!);
+    // The answer may come in this task or, from a batched message, in another one as «KEY: да».
+    const reply = ownerAnswers(s.tasks, task, lastReview.endedAt!)[0];
     if (reply) {
-      if (isOwnerYes(ownerReplyText(reply.body))) {
+      if (isOwnerYes(reply.text)) {
         setStatus(task, { status: "done", remove: ["approve", "rework"] });
         journal(`${task.key}: владелец принял.`);
       } else {
         setStatus(task, { status: "todo", add: ["rework"], remove: ["approve"] });
-        actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "owner-rework", workspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id), note: reply.id } });
+        actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "owner-rework", workspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id), note: reply.comment.id } });
         journal(`${task.key}: замечания владельца — на доработку.`);
       }
     } else if (!has(task, "approve")) {
@@ -673,9 +689,23 @@ function ownerReplies(s: ChainSnapshot, has: (task: TaskView, key: LabelKey) => 
     const waits = task.id === s.home?.id || task.status === "on_hold" || has(task, "question") || has(task, "owner");
     if (!waits || (task.status === "in_review" && has(task, "approve"))) continue;
     if (s.openRuns.some((r) => r.taskId === task.id && r.role !== "handoff")) continue;
-    for (const comment of task.comments) if (comment.createdAt > since && isOwnerComment(comment)) out.push({ task, comment });
+    for (const { comment } of ownerAnswers(s.tasks, task, since)) out.push({ task, comment });
   }
   return out;
+}
+
+// Owner comments after `since` meant for `task` (prompts.ts ownerAnswerFor): in the task itself,
+// and «KEY: …» lines of a batched answer that landed in another task. Oldest first.
+export function ownerAnswers(tasks: readonly TaskView[], task: TaskView, since: string): { comment: CommentView; text: string }[] {
+  const out: { comment: CommentView; text: string }[] = [];
+  for (const host of tasks) {
+    for (const comment of host.comments) {
+      if (comment.createdAt <= since || !isOwnerComment(comment)) continue;
+      const text = ownerAnswerFor(comment.body, task.key, host.id === task.id);
+      if (text !== null) out.push({ comment, text });
+    }
+  }
+  return out.sort((a, b) => a.comment.createdAt.localeCompare(b.comment.createdAt));
 }
 
 // Todo cards of the inbox project the handoff has not sorted yet.

@@ -164,7 +164,7 @@ describe("relay flow", () => {
     );
   }
 
-  function start() {
+  function start(extra: { now?: () => number } = {}) {
     relay = startRelay(server as never, {
       store,
       domain,
@@ -173,6 +173,7 @@ describe("relay flow", () => {
       debounceMs: 3_600_000,
       runCommand: async (command, args) => void notices.push([command, ...args]),
       log: () => {},
+      ...extra,
     });
     return relay;
   }
@@ -398,6 +399,60 @@ describe("relay flow", () => {
     expect(runs.map((r) => [r.attempt, r.outcome])).toEqual([[1, "failed"], [2, "failed"]]);
     expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).not.toContain("approve");
     expect(notices).toHaveLength(0);
+  });
+
+  it("19d: two launch errors of the executor → Todo, no owner labels, no decision; tried again the next day (PLG-2 review round 1, defect 3)", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig({ executors: { PLG: { preset: "Dev", fallbackPreset: "Dev B", reviewPresets: ["Review Codex"] } } });
+    preset("Dev B", "codex");
+    let clock = Date.now();
+    const realCreate = fake.paseo.workspaces.create;
+    fake.paseo.workspaces.create = async () => {
+      throw new Error("daemon unavailable");
+    };
+    start({ now: () => clock });
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    errors.mockRestore();
+    fake.paseo.workspaces.create = realCreate;
+    const runs = relay!.state.listRunsForTask(work.id).filter((r) => r.role === "executor");
+    expect(runs.map((r) => [r.attempt, r.outcome])).toEqual([[1, "failed"], [2, "failed"]]);
+    expect(store.tasks.getTask(work.id)?.status).toBe("todo");
+    expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).toEqual([]);
+    const outbox = store.db.prepare<[], { key: string; channel: string }>("SELECT key, channel FROM relay_outbox").all();
+    expect(outbox.filter((row) => row.channel === "decision")).toEqual([]);
+    expect(outbox.filter((row) => row.key.startsWith("notify:two-failures:"))).toEqual([expect.objectContaining({ channel: "digest" })]);
+    expect(relayComments(work.id).join("\n")).not.toContain("решение за владельцем");
+
+    // The same day: no third attempt. The next day: the queue tries again.
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => c.prompt.includes("Задача PLG-2"))).toHaveLength(0);
+    clock += 24 * 3600_000;
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => c.prompt.includes("Задача PLG-2"))).toHaveLength(1);
+  });
+
+  it("87: the executor sets In Review but its turn goes on: no reviewer until the turn ends (PLG-2 review round 1, defect 1)", async () => {
+    const { make } = board();
+    const work = make("Work");
+    make("Next");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    await agentSays(executor.agentId, work.id, "Сделано.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(1);
+    expect(relay!.state.listOpenRuns().map((r) => r.agentId)).toEqual([executor.agentId]);
+    await turnEnds(executor.agentId);
+    await relay!.reconcileNow();
+    expect(relay!.state.listRunsForTask(work.id).find((r) => r.role === "executor")?.outcome).toBe("reported");
+    expect(fake.created.length).toBeGreaterThan(1);
   });
 
   it("one workspace per card: a manual delegate reuses the task's live workspace, a new one only without it", async () => {
