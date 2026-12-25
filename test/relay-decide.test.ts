@@ -114,7 +114,7 @@ function snap(patch: Partial<ChainSnapshot> & { tasks?: TaskView[]; cfg?: RelayC
     now: NOW,
     config: cfg,
     chain: cfg.chains[0] as ChainConfig,
-    state: { chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null },
+    state: { chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null, paused: null, pausedAt: null, pausedBy: null },
     home: h,
     live: new Map(),
     openRuns: [],
@@ -139,7 +139,8 @@ function snap(patch: Partial<ChainSnapshot> & { tasks?: TaskView[]; cfg?: RelayC
   } as ChainSnapshot;
 }
 
-const kinds = (actions: Action[]) => actions.map((a) => a.kind);
+// The pass summary (for `relay status`) closes every decision; tests read the rest.
+const kinds = (actions: Action[]) => actions.filter((a) => a.kind !== "summary").map((a) => a.kind);
 const of = <K extends Action["kind"]>(actions: Action[], kind: K) => actions.filter((a): a is Extract<Action, { kind: K }> => a.kind === kind);
 
 describe("relay: parsing the lines the code reads (§19)", () => {
@@ -401,10 +402,10 @@ describe("relay: queue, limits and sleep", () => {
     expect(of(decide(snap({ tasks: [task("PLG-1", { status: "backlog", title: "Home" })] })), "setStatus")).toHaveLength(0);
   });
 
-  it("manual pause and missing home do nothing but one journal line", () => {
-    expect(kinds(decide(snap({ cfg: config({ paused: true }), tasks: [task("PLG-5")] })))).toEqual(["journal"]);
+  it("missing home does nothing but one journal line", () => {
     expect(kinds(decide(snap({ tasks: [task("PLG-5")], home: null })))).toEqual(["journal"]);
   });
+
 });
 
 describe("relay: handoff", () => {
@@ -687,5 +688,57 @@ describe("relay: finished cards are archived (owner 2026-12-26)", () => {
     expect(of(decide(snap({ tasks: [old] })), "archiveCard")).toHaveLength(0);
     const open = run({ role: "reviewer", taskId: "t-PLG-5" });
     expect(of(decide(snap({ tasks: [done], taskRuns: new Map([["t-PLG-5", [worked]]]), openRuns: [open] })), "archiveCard")).toHaveLength(0);
+  });
+});
+
+describe("relay: pause from the button or the CLI (owner 2026-12-26)", () => {
+  const pausedState = (paused: boolean | null) => ({
+    chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null,
+    paused, pausedAt: paused === null ? null : iso(MIN), pausedBy: paused === null ? null : "владелец, кнопка",
+  });
+  const summaryOf = (actions: Action[]) => of(actions, "summary")[0]!;
+
+  it("69: paused in the database → nothing starts, the queue is counted, no sleep", () => {
+    const tasks = [task("PLG-5"), task("PLG-6", { status: "in_review" })];
+    const actions = decide(snap({ tasks, state: pausedState(true), unhandedReports: [run({ role: "executor", taskId: "t-PLG-5", endedAt: iso(MIN) })] }));
+    expect(actions.filter((a) => a.kind.startsWith("launch"))).toHaveLength(0);
+    expect(of(actions, "chainState").some((a) => "asleepSince" in a.patch)).toBe(false);
+    expect(summaryOf(actions)).toMatchObject({ paused: true, queued: 2, working: 0 });
+    expect(summaryOf(actions).blocked).toContain("paused");
+    // The button wrote its own event; the decider does not repeat it.
+    expect(of(actions, "journal").filter((j) => j.event === "pause")).toHaveLength(0);
+  });
+
+  it("70: paused → a running agent finishes, its run is still read; no prompt is sent", () => {
+    const done = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "completed", lastTurnAt: iso(3 * MIN), turns: 1 });
+    const t5 = task("PLG-5", { status: "in_progress" });
+    const live = new Map([[done.agentId!, agent(done.agentId!, "idle")]]);
+    expect(of(decide(snap({ tasks: [t5], openRuns: [done], live })), "send")).toHaveLength(1);
+    const paused = decide(snap({ tasks: [t5], openRuns: [done], live, state: pausedState(true) }));
+    expect(of(paused, "send")).toHaveLength(0);
+
+    const working = run({ role: "executor", taskId: "t-PLG-6" });
+    const t6 = task("PLG-6", { status: "in_review" });
+    const actions = decide(snap({ tasks: [t6], openRuns: [working], live: new Map([[working.agentId!, agent(working.agentId!, "idle")]]), state: pausedState(true) }));
+    expect(of(actions, "closeRun")).toHaveLength(1);
+    expect(of(actions, "launchReviewer")).toHaveLength(0);
+  });
+
+  it("71: relay.json gives the default, the database overrides it", () => {
+    const tasks = [task("PLG-5")];
+    const fromFile = decide(snap({ cfg: config({ paused: true }), tasks }));
+    expect(of(fromFile, "launchExecutor")).toHaveLength(0);
+    expect(of(fromFile, "journal").find((j) => j.event === "pause")!.text).toContain("relay.json");
+    expect(of(decide(snap({ cfg: config({ paused: true }), tasks, state: pausedState(false) })), "launchExecutor")).toHaveLength(1);
+    expect(of(decide(snap({ tasks, state: pausedState(true) })), "launchExecutor")).toHaveLength(0);
+  });
+
+  it("72: the summary counts agents at work and the daily limit", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5" });
+    const actions = decide(snap({ tasks: [task("PLG-5", { status: "in_progress" }), task("PLG-6")], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!)]]) }));
+    expect(summaryOf(actions)).toMatchObject({ paused: false, asleep: false, working: 1 });
+    const limit = decide(snap({ cfg: config({ limits: { launchesPerDay: 1 } }), tasks: [task("PLG-6")], runsToday: [run({ role: "executor", taskId: "t-PLG-9", endedAt: iso(MIN) })] }));
+    expect(summaryOf(limit).blocked).toContain("launches");
+    expect(summaryOf(decide(snap({ tasks: [] }))).asleep).toBe(true);
   });
 });

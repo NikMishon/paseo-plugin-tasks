@@ -71,6 +71,7 @@ import {
 } from "./board-drag";
 import { MenuButton, MenuProvider, type MenuItem } from "./menu";
 import { ManageModal, NewTaskModal } from "./modals";
+import { RelayControl } from "./relay-control"; // fork: relay (FORK.md)
 
 const SORT_LABELS: Readonly<Record<TaskSort, string>> = {
   manual: "Manual",
@@ -1211,6 +1212,7 @@ function TasksBoardAndListShell({
             </View>
 
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+              <RelayControl theme={theme} compact={compact} /> {/* fork: relay (FORK.md) */}
               {/* View Switcher */}
               <View
                 style={{

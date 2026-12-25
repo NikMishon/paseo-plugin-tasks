@@ -9,6 +9,7 @@ import { startRelay, watchDomain, type RelayHandle } from "../server/relay";
 import { RELAY_AUTHOR } from "../server/relay/act";
 import { confirmRunAgents, loadLiveAgents } from "../server/relay/snapshot";
 import { openTasksDatabase } from "../server/sqlite";
+import { runTasksCli } from "../server/cli-runner";
 
 type Agent = { id: string; status: string; provider: string; workspaceId: string; updatedAt: string; archivedAt: string | null; pendingPermissions: { id: string }[] };
 
@@ -74,7 +75,12 @@ function fakePaseo(root: string) {
 
 function fakeServer(getPaseo: () => unknown) {
   const handlers = new Map<string, ((event: unknown, ctx: unknown) => unknown)[]>();
+  const rpcs = new Map<string, (input: unknown, ctx: unknown) => unknown>();
   return {
+    handle(contract: { name: string }, fn: (input: unknown, ctx: unknown) => unknown) {
+      rpcs.set(contract.name, fn);
+    },
+    call: (name: string, input: unknown = {}) => rpcs.get(name)!(input, { paseo: getPaseo() }),
     on(name: string, handler: (event: unknown, ctx: unknown) => unknown) {
       handlers.set(name, [...(handlers.get(name) ?? []), handler]);
       return () => handlers.set(name, (handlers.get(name) ?? []).filter((h) => h !== handler));
@@ -459,6 +465,42 @@ describe("relay flow", () => {
     expect(server.count("agent.turn_ended")).toBe(0);
     relay = null;
   });
+
+  it("73: pause from the CLI and the board button: nothing starts, running agents finish, resume starts again", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    start();
+    const paused = await runTasksCli(["relay", "pause"], store, domain, { threadId: "lead-1" });
+    expect(paused.exitCode).toBe(0);
+    expect(paused.stdout).toContain("Эстафета: пауза");
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(0);
+    const status = server.call("tasks.relay_status") as { state: string; paused: boolean; queued: number; pausedBy: string; source: string };
+    expect(status).toMatchObject({ state: "paused", paused: true, queued: 1, pausedBy: "агент lead-1", source: "button" });
+    const events = relay!.state.listEvents({ type: "pause" });
+    expect(events.map((e) => e.text)).toEqual([expect.stringContaining("Пауза (агент lead-1)")]);
+
+    const resumed = server.call("tasks.relay_set_paused", { paused: false }) as { paused: boolean };
+    expect(resumed.paused).toBe(false);
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(1);
+    expect(store.tasks.getTask(work.id)!.status).toBe("in_progress");
+    expect((server.call("tasks.relay_status") as { state: string; working: number })).toMatchObject({ state: "running", working: 1 });
+    // A pause now leaves the executor at work; the status says so.
+    server.call("tasks.relay_set_paused", { paused: true });
+    await relay!.reconcileNow();
+    expect(fake.archivedAgents).toHaveLength(0);
+    const json = JSON.parse((await runTasksCli(["relay", "status", "--json"], store, domain, {})).stdout);
+    expect(json).toMatchObject({ state: "paused", working: 1, detail: "работающие доделывают ход" });
+  });
+
+  it("74: relay status without relay.json says the relay is off", async () => {
+    board();
+    start();
+    expect((await runTasksCli(["relay", "status"], store, domain, {})).stdout).toContain("выключена");
+    expect((await runTasksCli(["relay", "pause"], store, domain, {})).exitCode).toBe(1);
+  });
 });
 
 describe("relay: live agents", () => {
@@ -484,6 +526,7 @@ describe("relay: live agents", () => {
     expect([...live.keys()]).toEqual(["a1", "a3"]);
     expect(live.get("a3")!.pendingPermissionIds).toEqual(["p"]);
   });
+
 });
 
 describe("relay: watching the domain", () => {

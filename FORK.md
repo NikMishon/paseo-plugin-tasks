@@ -22,7 +22,8 @@ Its tables (`relay_runs`, `relay_chain_state`, `relay_once`, `relay_resume`, and
 `MIGRATIONS` and `FORK_COLUMNS`; a column added later to an own table gets its own `ALTER TABLE`
 there. Every relay launch takes its preset from `server/relay/choose.ts` (`choosePreset`), the
 one place to change when presets become per role with provider by quota (design §19a).
-It watches task changes by wrapping methods of the `domain` object at start-up
+Pause, resume and status live in `server/relay/control.ts` (pause state in `relay_chain_state`,
+relay.json `paused` is only the default). It watches task changes by wrapping methods of the `domain` object at start-up
 (`watchDomain`), so `server/domain.ts` is not edited.
 
 **Merge points in upstream files** (keep them when merging upstream):
@@ -30,6 +31,17 @@ It watches task changes by wrapping methods of the `domain` object at start-up
 - `index.server.ts`: `import { startRelay } from "./server/relay";`, the `startRelay(...)` call
   right before the bridge starts, and `relay.stop();` in the cleanup. Each line is marked
   `// fork: relay (FORK.md)`.
+
+- `server/cli-runner.ts`: `import { runRelayCli } from "./fork/cli";` and one dispatch line
+  `if (cmd0 === "relay") return runRelayCli(...)` right after `twoWord` — the
+  `paseo-tasks relay pause|resume|status` commands (`server/fork/cli.ts`). Marked
+  `// fork: relay (FORK.md)`.
+
+- `client/screen.tsx`: `import { RelayControl } from "./relay-control";` and
+  `<RelayControl theme={theme} compact={compact} />` first in the right group of the top toolbar —
+  the «Пауза / Продолжить» button with the relay state and agents at work. Marked
+  `// fork: relay (FORK.md)`. Its RPCs (`tasks.relay_status`, `tasks.relay_set_paused`) are in
+  `shared/relay-contract.ts` and registered by `startRelay`, so `index.server.ts` gets no new line.
 
 - `server/domain.ts` `delegate`: one workspace per task card. Before `paseo.workspaces.create`
   it takes the task's live workspace (`liveTaskWorkspace` from `server/fork/workspace.ts`:

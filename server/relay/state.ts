@@ -54,6 +54,10 @@ export interface ChainState {
   lastJournal: string | null;
   // Todo/Backlog fingerprint the last handoff saw, so a refill wakes it once (§19b).
   refillSeen: string | null;
+  // Pause from the button or `paseo-tasks relay pause` (null: relay.json decides).
+  paused: boolean | null;
+  pausedAt: string | null;
+  pausedBy: string | null;
 }
 
 // Event feed (§19c): every decision of the relay is one row.
@@ -219,6 +223,9 @@ export function initRelaySchema(db: PluginDatabase): void {
   // Columns added after a table was first created (own tables only, never upstream ones).
   const columns = db.prepare<[], { name: string }>("PRAGMA table_info(relay_chain_state)").all().map((c) => c.name);
   if (!columns.includes("refill_seen")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN refill_seen TEXT");
+  if (!columns.includes("paused")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN paused INTEGER");
+  if (!columns.includes("paused_at")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN paused_at TEXT");
+  if (!columns.includes("paused_by")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN paused_by TEXT");
 }
 
 export type NewRun = Pick<RelayRun, "chainId" | "role" | "taskId"> &
@@ -339,7 +346,7 @@ export function createRelayState(db: PluginDatabase) {
   function getChainState(chainId: string): ChainState {
     db.prepare("INSERT OR IGNORE INTO relay_chain_state (chain_id) VALUES (?)").run(chainId);
     const row = db
-      .prepare<[string], { chain_id: string; asleep_since: string | null; first_task_id: string | null; plan_mtime_seen: number | null; last_journal: string | null; refill_seen: string | null }>(
+      .prepare<[string], { chain_id: string; asleep_since: string | null; first_task_id: string | null; plan_mtime_seen: number | null; last_journal: string | null; refill_seen: string | null; paused: number | null; paused_at: string | null; paused_by: string | null }>(
         "SELECT * FROM relay_chain_state WHERE chain_id = ?",
       )
       .get(chainId)!;
@@ -350,6 +357,9 @@ export function createRelayState(db: PluginDatabase) {
       planMtimeSeen: row.plan_mtime_seen,
       lastJournal: row.last_journal,
       refillSeen: row.refill_seen,
+      paused: row.paused === null || row.paused === undefined ? null : row.paused !== 0,
+      pausedAt: row.paused_at ?? null,
+      pausedBy: row.paused_by ?? null,
     };
   }
 
@@ -361,8 +371,12 @@ export function createRelayState(db: PluginDatabase) {
       planMtimeSeen: "plan_mtime_seen",
       lastJournal: "last_journal",
       refillSeen: "refill_seen",
+      paused: "paused",
+      pausedAt: "paused_at",
+      pausedBy: "paused_by",
     };
-    for (const [key, value] of Object.entries(patch) as [keyof typeof columns, string | number | null][]) {
+    for (const [key, raw] of Object.entries(patch) as [keyof typeof columns, string | number | boolean | null][]) {
+      const value = typeof raw === "boolean" ? (raw ? 1 : 0) : raw;
       db.prepare(`UPDATE relay_chain_state SET ${columns[key]} = ? WHERE chain_id = ?`).run(value, chainId);
     }
   }

@@ -25,6 +25,7 @@ import type {
 import { attachmentDownloadUrl } from "./attachments";
 import { seedDemoData, type TasksApiStore, type TasksDomain } from "./domain";
 import { reviewEvidenceVerdict, reviewEvidenceInstructions } from "./review-evidence";
+import { runRelayCli } from "./fork/cli"; // fork: relay (FORK.md)
 
 export interface CliRunContext {
   cwd?: string;
@@ -472,6 +473,7 @@ export async function runTasksCli(
 
     const [cmd0, cmd1, ...restPos] = parsed.positionals;
     const twoWord = `${cmd0} ${cmd1 ?? ""}`.trim();
+    if (cmd0 === "relay") return runRelayCli(cmd1, wantJson, invokingThreadId, store); // fork: relay (FORK.md)
 
     if (cmd0 === "status") {
       const payload = { name: "Tasks", version: "0.1.0" };

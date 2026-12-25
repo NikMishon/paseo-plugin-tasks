@@ -4,6 +4,8 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import type { TasksApiStore, TasksDomain } from "../domain";
 import { act, gitHeadOf } from "./act";
 import { readRelayConfig } from "./config";
+import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
+import { relaySetPausedRpc, relayStatusRpc } from "../../shared/relay-contract";
 import { decide } from "./decide";
 import { adoptOrphanRuns, buildSnapshot, chainProjects, confirmRunAgents, loadLiveAgents } from "./snapshot";
 import { createRelayState, type RelayState, type TurnOutcome } from "./state";
@@ -95,7 +97,7 @@ function lastAssistantText(timeline: readonly unknown[]): string | null {
   return null;
 }
 
-export function startRelay(server: Pick<PluginServerContext, "on">, deps: RelayDeps): RelayHandle {
+export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pick<PluginServerContext, "handle">>, deps: RelayDeps): RelayHandle {
   const state = createRelayState(deps.store.db);
   const now = deps.now ?? Date.now;
   const log = deps.log ?? ((message: string) => console.info(`Tasks relay: ${message}`));
@@ -105,6 +107,7 @@ export function startRelay(server: Pick<PluginServerContext, "on">, deps: RelayD
   let running: Promise<void> = Promise.resolve();
   let lastConfigError: string | null = null;
   let followUps = 0;
+  const summaries = new Map<string, PassSummary>();
 
   const reconcile = async (): Promise<boolean> => {
     if (stopped) return false;
@@ -143,8 +146,10 @@ export function startRelay(server: Pick<PluginServerContext, "on">, deps: RelayD
       }
       const snapshot = await buildSnapshot({ store: deps.store, state, config, chain, live, now: at, gitHead: (id) => gitHeadOf(paseo!, id) });
       const actions = decide(snapshot);
+      const summary = actions.find((a): a is Extract<typeof a, { kind: "summary" }> => a.kind === "summary");
+      if (summary) summaries.set(chain.id, { ...summary, at: new Date(at).toISOString() });
       await act(actions, { store: deps.store, domain: deps.domain, paseo, state, config, chain, snapshot, now: at, runCommand: deps.runCommand, log: (m) => log(`[${chain.id}] ${m}`) });
-      if (chain.mode === "live" && actions.some((a) => a.kind !== "journal" && a.kind !== "notify" && a.kind !== "send" && a.kind !== "comment" && a.kind !== "archiveCard")) changed = true;
+      if (chain.mode === "live" && actions.some((a) => a.kind !== "journal" && a.kind !== "notify" && a.kind !== "send" && a.kind !== "comment" && a.kind !== "archiveCard" && a.kind !== "summary")) changed = true;
     }
     return changed;
   };
@@ -188,6 +193,10 @@ export function startRelay(server: Pick<PluginServerContext, "on">, deps: RelayD
     server.on("agent.archived", () => schedule()),
     server.on("agent.created", () => schedule()),
   ];
+  // Board button (fork, FORK.md): status and pause go through the same code as the CLI.
+  server.handle?.(relayStatusRpc, () => relayStatus(deps.store));
+  server.handle?.(relaySetPausedRpc, ({ paused }) => setRelayPaused(deps.store, paused, "владелец, кнопка"));
+  registerActiveRelay({ state, summaries, schedule: (delay) => schedule(delay) });
   const interval = setInterval(() => schedule(0), deps.intervalMs ?? 15 * 60_000);
   schedule(5_000);
 
@@ -203,6 +212,7 @@ export function startRelay(server: Pick<PluginServerContext, "on">, deps: RelayD
     },
     stop() {
       stopped = true;
+      registerActiveRelay(null);
       if (timer) clearTimeout(timer);
       clearInterval(interval);
       unwatch();
