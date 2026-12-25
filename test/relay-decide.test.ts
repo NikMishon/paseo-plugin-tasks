@@ -5,7 +5,7 @@ import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig
 import { choosePreset } from "../server/relay/choose";
 import { buildQueue, decide, pickReviewPreset } from "../server/relay/decide";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
-import { isOwnerYes, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
+import { isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
 import type { RelayRun, ResumeRow } from "../server/relay/state";
 import { dayKey, inWorkHours } from "../server/relay/time";
 
@@ -898,5 +898,108 @@ describe("relay: the owner's answer is read as he wrote it (live PLG-3, PLG-9)",
     expect(of(viaTelegram, "setStatus")[0]).toMatchObject({ status: "done" });
     const byAgentCli = decide(snap({ tasks: [withReply(comment({ kind: "user", authorName: "cli", body: "Учёл замечание", createdAt: iso(MIN) }))], taskRuns: runs }));
     expect(of(byAgentCli, "setStatus")).toHaveLength(0);
+  });
+});
+
+describe("relay: an executor keeps its place until its turn ends (PLG-2 review round 1, defect 1)", () => {
+  const shared = (top: Record<string, unknown> = {}) =>
+    config({ concurrency: 1, executors: { PLG: { preset: "Folder Dev", reviewPresets: ["Review Codex"] } } }, { maxAgents: 1, ...top });
+
+  it("87: In Review while the agent still runs: the run stays open, no second executor in the shared folder", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-2" });
+    const tasks = [task("PLG-2", { status: "in_review" }), task("PLG-3")];
+    const running = decide(snap({ cfg: shared(), tasks, openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!)]]) }));
+    expect(of(running, "closeRun")).toHaveLength(0);
+    expect(of(running, "launchExecutor")).toHaveLength(0);
+    expect(of(running, "launchReviewer")).toHaveLength(0);
+    expect(of(running, "summary")[0]).toMatchObject({ working: 1 });
+
+    // A permission request holds the place too.
+    const asking = decide(snap({ cfg: shared(), tasks, openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, "idle", { pendingPermissionIds: ["p-1"] })]]) }));
+    expect(of(asking, "closeRun")).toHaveLength(0);
+    expect(of(asking, "launchExecutor")).toHaveLength(0);
+
+    // The turn ended: the run closes and the place is free again.
+    const idle = decide(snap({ cfg: shared(), tasks, openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, "idle")]]) }));
+    expect(of(idle, "closeRun")[0]).toMatchObject({ runId: r.id, outcome: "reported" });
+    expect(of(idle, "launchExecutor").map((a) => a.taskId)).toEqual(["t-PLG-3"]);
+  });
+
+  it("88: the same for every status change; Done by the executor goes back to In Review at once, the close waits", () => {
+    for (const patch of [
+      { status: "on_hold" as const, labels: ["question"] },
+      { status: "todo" as const, labels: ["waiting"] },
+      { status: "canceled" as const },
+      { status: "backlog" as const },
+    ]) {
+      const r = run({ role: "executor", taskId: "t-PLG-2" });
+      const actions = decide(snap({ cfg: shared(), tasks: [task("PLG-2", patch), task("PLG-3")], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!)]]) }));
+      expect(of(actions, "closeRun")).toHaveLength(0);
+      expect(of(actions, "launchExecutor")).toHaveLength(0);
+    }
+    const r = run({ role: "executor", taskId: "t-PLG-2" });
+    const doneBySelf = task("PLG-2", { status: "done", comments: [comment({ kind: "system", body: `Status changed to Done by agent (${r.agentId})` })] });
+    const actions = decide(snap({ cfg: shared(), tasks: [doneBySelf, task("PLG-3")], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!)]]) }));
+    expect(of(actions, "setStatus")[0]).toMatchObject({ taskId: "t-PLG-2", status: "in_review" });
+    expect(of(actions, "closeRun")).toHaveLength(0);
+    expect(of(actions, "launchExecutor")).toHaveLength(0);
+  });
+
+  it("89: with worktrees too, the running executor counts against concurrency", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-2" });
+    const actions = decide(snap({ cfg: config({ concurrency: 1 }), tasks: [task("PLG-2", { status: "in_review" }), task("PLG-3")], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!)]]) }));
+    expect(of(actions, "launchExecutor")).toHaveLength(0);
+    expect(of(actions, "summary")[0]).toMatchObject({ working: 1 });
+  });
+});
+
+describe("relay: «KEY: да» from a batched message (PLG-2 review round 1, defect 2)", () => {
+  const tg = (text: string) =>
+    `**Владелец ответил в Telegram** (основной аккаунт → рабочий аккаунт, получено плагином Telegram)\n\n> 26.12 02:05: ${text.replace(/\n/g, "\n> ")}\n\nЭто ответ владельца — равносилен его комментарию в задаче.`;
+
+  it("90: the answer for a task is its key line, or the unaddressed text in its own card", () => {
+    expect(ownerAnswerFor(tg("PLG-5: да"), "PLG-5", true)).toBe("да");
+    expect(ownerAnswerFor(tg("plg-5 — апрув"), "PLG-5", false)).toBe("апрув");
+    expect(ownerAnswerFor(tg("да"), "PLG-5", true)).toBe("да");
+    expect(ownerAnswerFor(tg("да"), "PLG-5", false)).toBeNull();
+    expect(ownerAnswerFor(tg("PLG-6: да"), "PLG-5", true)).toBeNull();
+    const batch = tg("PLG-5: поправь кнопку\nи цвет\nPLG-6: да");
+    expect(ownerAnswerFor(batch, "PLG-5", true)).toBe("поправь кнопку\nи цвет");
+    expect(ownerAnswerFor(batch, "PLG-6", false)).toBe("да");
+    expect(isOwnerYes(ownerAnswerFor(tg("PLG-5: поправь"), "PLG-5", true)!)).toBe(false);
+    expect(ownerAnswerFor("PLG-5: да", "PLG-5", true)).toBe("да");
+  });
+
+  const awaiting = (key: string, comments: CommentView[] = []) => task(key, { status: "in_review", labels: ["approve"], comments });
+  const ownerRun = (key: string) => run({ role: "reviewer", taskId: `t-${key}`, endedAt: iso(10 * MIN), outcome: "owner", startedAt: iso(20 * MIN) });
+  const fromBridge = (text: string) => comment({ kind: "user", authorName: "cli", body: tg(text), createdAt: iso(MIN) });
+
+  it("91: «KEY: да» in the bridge's format accepts; «KEY: поправь» is a remark", () => {
+    const runs = new Map([["t-PLG-5", [ownerRun("PLG-5")]]]);
+    const yes = decide(snap({ tasks: [awaiting("PLG-5", [fromBridge("PLG-5: да")])], taskRuns: runs }));
+    expect(of(yes, "setStatus")[0]).toMatchObject({ taskId: "t-PLG-5", status: "done" });
+    const fix = decide(snap({ tasks: [awaiting("PLG-5", [fromBridge("PLG-5: поправь кнопку")])], taskRuns: runs }));
+    expect(of(fix, "setStatus")[0]).toMatchObject({ taskId: "t-PLG-5", status: "todo", addLabels: ["rework"] });
+  });
+
+  it("92: one reply to a batch lands in the first task and answers each task by its key", () => {
+    const runs = new Map([["t-PLG-5", [ownerRun("PLG-5")]], ["t-PLG-6", [ownerRun("PLG-6")]]]);
+    const both = decide(snap({ tasks: [awaiting("PLG-5", [fromBridge("PLG-5: поправь кнопку\nPLG-6: да")]), awaiting("PLG-6")], taskRuns: runs }));
+    expect(of(both, "setStatus").find((a) => a.taskId === "t-PLG-5")).toMatchObject({ status: "todo", addLabels: ["rework"] });
+    expect(of(both, "setStatus").find((a) => a.taskId === "t-PLG-6")).toMatchObject({ status: "done" });
+
+    // Only the second key answered: the first task still waits for its answer.
+    const second = decide(snap({ tasks: [awaiting("PLG-5", [fromBridge("PLG-6: апрув")]), awaiting("PLG-6")], taskRuns: runs }));
+    expect(of(second, "setStatus").find((a) => a.taskId === "t-PLG-5")).toBeUndefined();
+    expect(of(second, "setStatus").find((a) => a.taskId === "t-PLG-6")).toMatchObject({ status: "done" });
+  });
+
+  it("93: a «KEY: …» line for a waiting task wakes the handoff even when it landed in another card", () => {
+    const runs = new Map([["t-PLG-5", [ownerRun("PLG-5")]]]);
+    const reply = fromBridge("PLG-7: делай вариант А");
+    const actions = decide(snap({ tasks: [awaiting("PLG-5", [reply]), task("PLG-7", { status: "on_hold", labels: ["question"] })], taskRuns: runs, state: { chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null, ownerSeen: iso(10 * MIN), paused: null, pausedAt: null, pausedBy: null } }));
+    expect(of(actions, "launchHandoff")[0]?.ownerReplies).toEqual([reply.id]);
+    // Not for PLG-5: its acceptance is untouched.
+    expect(of(actions, "setStatus").find((a) => a.taskId === "t-PLG-5")).toBeUndefined();
   });
 });

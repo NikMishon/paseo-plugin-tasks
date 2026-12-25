@@ -3,7 +3,7 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
 import { act, cleanReviewCopy, headOfRun, runFile } from "./act";
-import { isOwnerComment } from "./decide";
+import { isOwnerComment, ownerAnswers } from "./decide";
 import { flushOutbox, NOTIFY_QUEUED } from "./outbox";
 import { readRelayConfig, labelName, type RelayConfig } from "./config";
 import { resolveBoard } from "./board";
@@ -183,7 +183,10 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
           send: (taskKey, text) => sendNotice(config, taskKey, text),
           ownerAnsweredSince: (taskKey, since) => {
             const task = deps.store.tasks.getTaskByKey(taskKey);
-            return Boolean(task && deps.store.tasks.listComments(task.id).some((c) => c.createdAt > since && isOwnerComment({ ...c, threadId: c.threadId ?? null })));
+            if (task && deps.store.tasks.listComments(task.id).some((c) => c.createdAt > since && isOwnerComment({ ...c, threadId: c.threadId ?? null }))) return true;
+            // A batched answer («KEY: да») lands in the task of the batch's first key.
+            const view = snapshot.tasks.find((t) => t.key.toUpperCase() === taskKey.toUpperCase());
+            return Boolean(view && ownerAnswers(snapshot.tasks, view, since).length > 0);
           },
           event: (text, taskKey, type) => {
             const task = taskKey ? deps.store.tasks.getTaskByKey(taskKey) : undefined;

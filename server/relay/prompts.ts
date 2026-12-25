@@ -74,6 +74,34 @@ export function ownerReplyText(body: string): string {
   return quoted.join("\n").trim();
 }
 
+// The part of an owner reply meant for one task. A batch of decisions asks to answer starting
+// with the task key («PLG-5: да», outbox.ts), and the Telegram reply lands in the task of the
+// first key, so: a line that starts with a key opens that key's answer (until the next key line);
+// lines before any key belong to the task the comment is on (`onTask`). A comment on another task
+// counts only through lines with this task's key. Null — the reply is not for this task.
+export function ownerAnswerFor(body: string, taskKey: string, onTask: boolean): string | null {
+  const keyLine = new RegExp(String.raw`^[\s*_\`]*(${KEY})[*_\`]*(?:\s*[:—–-]\s*|\s+|$)(.*)$`, "i");
+  const parts = new Map<string, string[]>();
+  let current = "";
+  for (const line of ownerReplyText(body).split(/\r?\n/)) {
+    const match = line.match(keyLine);
+    if (match) {
+      current = match[1]!.toUpperCase();
+      // The rest of a key line is the start of its answer.
+      parts.set(current, [...(parts.get(current) ?? []), match[2]!]);
+      continue;
+    }
+    parts.set(current, [...(parts.get(current) ?? []), line]);
+  }
+  const text = (key: string) => (parts.get(key) ?? []).join("\n").trim();
+  const own = parts.has(taskKey.toUpperCase()) ? text(taskKey.toUpperCase()) : null;
+  if (own !== null) return own;
+  if (!onTask) return null;
+  const unaddressed = text("");
+  if (unaddressed) return unaddressed;
+  return [...parts.keys()].some((key) => key !== "") ? null : unaddressed;
+}
+
 export interface ExecutorPromptInput {
   chain: string;
   key: string;

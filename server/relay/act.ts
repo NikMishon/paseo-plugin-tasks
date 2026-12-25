@@ -312,10 +312,13 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
           // One retry on the fallback preset, through the queue like a failed turn.
           state.putResume({ taskId: current.id, reason: "retry", workspaceId: resume?.workspaceId ?? null, reportCommentId: null, note: `запуск не удался: ${message}` });
         } else {
+          // Same as two failed turns (decide.ts twoFailures, §19d): an automation failure, not the
+          // owner's decision. The task waits in Todo, the queue skips it today (two failed runs)
+          // and tries again tomorrow; one line in the daily digest.
           state.takeResume(current.id);
-          await perform({ kind: "setStatus", taskId: current.id, status: "on_hold", addLabels: ["question"] }, ctx, journal);
-          store.tasks.createComment({ taskId: current.id, kind: "system", authorName: RELAY_AUTHOR, presetName: null, threadId: null, body: `Эстафета: две попытки запуска не удались, решение за владельцем. Последняя ошибка: ${message}` });
-          await perform({ kind: "notify", taskKey: current.key, message: `${chain.id}: ${current.key}: две попытки исполнителя не удались (${message}).`, onceKey: `notify:two-failures:${run.id}` }, ctx, journal);
+          await perform({ kind: "setStatus", taskId: current.id, status: "todo" }, ctx, journal);
+          journal(`${current.key}: две попытки запуска исполнителя не удались (${message}); снова — завтра.`, `two-failures:${run.id}`, { type: "error", taskId: current.id });
+          await perform({ kind: "notify", channel: "digest", taskKey: current.key, message: `${current.key} «${current.title}»: две попытки запуска исполнителя не удались (${message}), повтор завтра.`, onceKey: `notify:two-failures:${run.id}` }, ctx, journal);
         }
         throw error;
       }
