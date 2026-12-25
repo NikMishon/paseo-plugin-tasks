@@ -1,6 +1,7 @@
 // Short instructions (task key, skill, facts only the code knows) and tolerant
 // parsing of the lines the code reads (design/README.md §9, §10, §14, §19).
 // Rules for the roles live in skills, not here.
+import type { CopiedRepo } from "../fork/review-copy";
 
 // JS \b is ASCII-only, so Cyrillic words need explicit boundaries.
 const END = String.raw`(?=$|[\s.,;:!?)\]»"'—–-])`;
@@ -147,6 +148,32 @@ export interface ReviewerPromptInput {
   // The reviewer's own temporary copy and the HEAD it was cut at (§14.1).
   copyDirectory?: string | null;
   copyHead?: string | null;
+  // What the copy holds: each repository, its copy and commit (PLG-28).
+  copyRepos?: readonly CopiedRepo[] | null;
+}
+
+const SELF_COPY = "`git -C <репозиторий> worktree add --detach <путь вне рабочего места исполнителя> <коммит>`";
+
+// Where each repository of the reviewer's copy is and which commit it holds (PLG-28).
+function copyLines(repos: readonly CopiedRepo[]): string[] {
+  const short = (sha: string) => sha.slice(0, 12);
+  const lines = repos.map((r) => {
+    const where = { external: "отдельный репозиторий", nested: "вложенный репозиторий", submodule: "подмодуль", root: "репозиторий" }[r.place] + ` ${r.repo}`;
+    const from =
+      r.from === "report"
+        ? `коммит ${short(r.head)} из отчёта исполнителя${r.branch ? ` (ветка ${r.branch})` : ""}`
+        : r.place === "submodule"
+          ? `коммит ${short(r.head)}, записанный в родительском репозитории`
+          : `HEAD ${short(r.head)} (в отчёте коммита этого репозитория нет)`;
+    return `- ${where} → ${r.path}: ${from}`;
+  });
+  const named = repos.some((r) => r.from === "report");
+  return [
+    `Что в копии:\n${lines.join("\n")}`,
+    named
+      ? `Сверь с отчётом: если работа ещё в каком-то репозитории или на другом коммите, которых здесь нет, — сделай копию нужного коммита сам: ${SELF_COPY}, и проверяй там.`
+      : `В отчёте исполнителя код не нашёл ни одного коммита, поэтому копия — с HEAD рабочего места исполнителя, а это может быть не его работа. Найди в отчёте репозиторий и коммит (вложенный репозиторий, отдельный репозиторий задачи) и сделай копию нужного коммита сам: ${SELF_COPY}; проверяй там.`,
+  ];
 }
 
 export function reviewerInstructions(input: ReviewerPromptInput): string {
@@ -156,8 +183,10 @@ export function reviewerInstructions(input: ReviewerPromptInput): string {
       (input.reportCommentId ? ` Отчёт исполнителя — комментарий ${input.reportCommentId}.` : " Отчёт исполнителя — последний комментарий агента в задаче.") +
       (input.workspaceDirectory ? ` Рабочее место исполнителя: ${input.workspaceDirectory}.` : ""),
     input.copyDirectory
-      ? `Ты работаешь в своей временной копии ${input.copyDirectory} — git worktree на HEAD исполнителя ${input.copyHead?.slice(0, 12) ?? ""} (вложенные репозитории — тоже копии на их HEAD). Проверки и тесты запускай здесь. Рабочее место исполнителя только читай: ничего там не правь, не коммить и не переключай ветки. Нужна другая ветка — \`git checkout --detach <ветка>\` в копии. Незакоммиченного исполнителя в копии нет. Копия удаляется после проверки.`
-      : "Своей копии нет: рабочее место исполнителя только читай — ничего не правь и не коммить.",
+      ? input.copyRepos?.length
+        ? `Ты работаешь в своей временной копии ${input.copyDirectory} — git worktree на коммите ${input.copyHead?.slice(0, 12) ?? ""}. Проверки и тесты запускай здесь. Рабочее место исполнителя только читай: ничего там не правь, не коммить и не переключай ветки. В копии переключать коммит можно (\`git checkout --detach <коммит>\`), коммитить нельзя: коммит в копии отменяет вердикт. Незакоммиченного исполнителя в копии нет. Копия удаляется после проверки.\n${copyLines(input.copyRepos).join("\n")}`
+        : `Ты работаешь в своей временной копии ${input.copyDirectory} — git worktree на HEAD исполнителя ${input.copyHead?.slice(0, 12) ?? ""} (вложенные репозитории — тоже копии на их HEAD). Проверки и тесты запускай здесь. Рабочее место исполнителя только читай: ничего там не правь, не коммить и не переключай ветки. Нужна другая ветка — \`git checkout --detach <ветка>\` в копии. Незакоммиченного исполнителя в копии нет. Копия удаляется после проверки.`
+      : `Своей копии нет: рабочее место исполнителя только читай — ничего не правь и не коммить. Копию нужного коммита из отчёта сделай сам: ${SELF_COPY}.`,
     "Код читает последнюю строку твоего комментария: `Вердикт: принято`, `Вердикт: вернуть` или `Вердикт: приёмка владельца — почему`.",
   ].join("\n");
 }

@@ -625,6 +625,143 @@ describe("relay flow", () => {
     expect(sh(tempDir, "worktree", "list")).not.toContain("review-copies");
   });
 
+  // PLG-28: the guard watches the reviewer's copy, the copy is cut at the commits of the executor's report.
+  describe("PLG-28: review copy from the executor's report", () => {
+    const sh = (cwd: string, ...args: string[]) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+    const commitIn = async (dir: string, file: string, text: string) => {
+      await mkdir(dir, { recursive: true });
+      if (!existsSync(join(dir, ".git"))) sh(dir, "init", "-q", "-b", "main");
+      await writeFile(join(dir, file), text);
+      sh(dir, "add", file);
+      sh(dir, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", file);
+      return sh(dir, "rev-parse", "HEAD");
+    };
+    // The executor reports and goes to In Review; the reviewer starts. Returns the reviewer and its copy.
+    const toReview = async (report: string) => {
+      const { make } = board();
+      const work = make("Work");
+      await writeConfig();
+      start();
+      await relay!.reconcileNow();
+      const executor = fake.created[0]!;
+      await agentSays(executor.agentId, work.id, report);
+      domain.updateTask({ taskId: work.id, status: "in_review", authorName: `agent (${executor.agentId})` });
+      await turnEnds(executor.agentId);
+      await relay!.reconcileNow();
+      await relay!.reconcileNow();
+      const reviewer = fake.created.find((c) => c.prompt.includes("Ты проверяющий"))!;
+      return { work, executor, reviewer, copyDir: fake.workspaces.get(reviewer.workspaceId)!.dir };
+    };
+    const verdict = async (reviewer: { agentId: string }, taskId: string) => {
+      await agentSays(reviewer.agentId, taskId, "Проверил.\nВердикт: принято");
+      await turnEnds(reviewer.agentId);
+      await relay!.reconcileNow();
+    };
+    let outerDir: string;
+    beforeEach(async () => {
+      outerDir = await mkdtemp(join(tmpdir(), "tasks-relay-ext-"));
+      await writeFile(join(tempDir, ".gitignore"), "plugins/\nreview-copies/\n*.db*\nrelay.json\n");
+      await commitIn(tempDir, "README.md", "outer v1");
+    });
+    afterEach(async () => {
+      await rm(outerDir, { recursive: true, force: true });
+    });
+
+    it("another agent's commit in the shared project folder during the review does not void the verdict", async () => {
+      const { work, reviewer, copyDir } = await toReview("Сделано.\nПредлагаю следующим: нет");
+      // Another agent commits to the shared folder (main) while the reviewer works.
+      await commitIn(tempDir, "OTHER.md", "another task");
+      await verdict(reviewer, work.id);
+      expect(store.tasks.getTask(work.id)?.status).toBe("done");
+      expect(relay!.state.listEvents({ type: "error" })).toEqual([]);
+      expect(existsSync(copyDir)).toBe(false);
+    });
+
+    it("checking out another commit in the copy is fine; the reviewer's own commit there voids the verdict", async () => {
+      await commitIn(tempDir, "README.md", "outer v2");
+      const { work, reviewer, copyDir } = await toReview("Сделано.\nПредлагаю следующим: нет");
+      // A bug check on the commit before the fix and back: allowed.
+      sh(copyDir, "checkout", "-q", "--detach", "HEAD~1");
+      await verdict(reviewer, work.id);
+      expect(store.tasks.getTask(work.id)?.status).toBe("done");
+
+      domain.updateTask({ taskId: work.id, status: "in_review" });
+      await relay!.reconcileNow();
+      await relay!.reconcileNow();
+      const second = fake.created.filter((c) => c.prompt.includes("Ты проверяющий")).at(-1)!;
+      expect(second.agentId).not.toBe(reviewer.agentId);
+      const secondCopy = fake.workspaces.get(second.workspaceId)!.dir;
+      await commitIn(secondCopy, "REVIEWER.md", "reviewer was here");
+      await verdict(second, work.id);
+      expect(store.tasks.getTask(work.id)?.status).not.toBe("done");
+      expect(relay!.state.listEvents({ type: "error" }).map((e) => e.text).join("\n")).toContain("проверяющий коммитил в своей копии");
+    });
+
+    it("work in a nested repository on its branch: the copy holds the commit of the report, not the nested HEAD", async () => {
+      const inner = join(tempDir, "plugins", "inner");
+      const installed = await commitIn(inner, "code.ts", "inner v1");
+      sh(inner, "checkout", "-q", "-b", "fix/thing");
+      await commitIn(inner, "code.ts", "inner v2");
+      const fixed = await commitIn(inner, "code.ts", "inner v3 — the fix");
+      sh(inner, "checkout", "-q", "--detach", installed); // the shared folder runs the installed version
+      const { reviewer, copyDir } = await toReview(`Сделано: ветка fix/thing, коммиты ${fixed.slice(0, 7)}.\nПредлагаю следующим: нет`);
+      expect(readFileSync(join(copyDir, "plugins", "inner", "code.ts"), "utf8")).toBe("inner v3 — the fix");
+      expect(sh(join(copyDir, "plugins", "inner"), "rev-parse", "HEAD")).toBe(fixed);
+      expect(reviewer.prompt).toContain(`коммит ${fixed.slice(0, 12)} из отчёта исполнителя (ветка fix/thing)`);
+      expect(sh(inner, "rev-parse", "HEAD")).toBe(installed);
+    });
+
+    it("work in a separate repository named in the report: the reviewer starts in its copy at the report's commit, submodules included", async () => {
+      const lib = join(outerDir, "lib");
+      await commitIn(lib, "lib.ts", "lib v1");
+      const app = join(outerDir, "app");
+      await commitIn(app, "app.ts", "app v1");
+      execFileSync("git", ["-C", app, "-c", "protocol.file.allow=always", "submodule", "add", "-q", lib, "lib"]);
+      sh(app, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "submodule");
+      const done = await commitIn(app, "app.ts", "app v2 — the work");
+      await commitIn(app, "app.ts", "app v3 — later, not in the report");
+      const { reviewer, copyDir } = await toReview(`Работа в отдельном репозитории ${app}, коммит ${done.slice(0, 9)}.\nПредлагаю следующим: нет`);
+      expect(copyDir.startsWith(join(tempDir, "review-copies"))).toBe(true);
+      expect(readFileSync(join(copyDir, "app.ts"), "utf8")).toBe("app v2 — the work");
+      expect(readFileSync(join(copyDir, "lib", "lib.ts"), "utf8")).toBe("lib v1");
+      expect(reviewer.prompt).toContain(`отдельный репозиторий ${app} → ${copyDir}: коммит ${done.slice(0, 12)} из отчёта исполнителя`);
+      await verdict(reviewer, (store.tasks.listTasks({}).find((t) => t.title === "Work"))!.id);
+      expect(existsSync(copyDir)).toBe(false);
+      expect(sh(app, "worktree", "list")).not.toContain("review-copies");
+    });
+
+    it("a branch without commits counts only when it is in one repository", async () => {
+      const inner = join(tempDir, "plugins", "inner");
+      const installed = await commitIn(inner, "code.ts", "inner v1");
+      sh(inner, "checkout", "-q", "-b", "fix/only-here");
+      const tip = await commitIn(inner, "code.ts", "inner v2");
+      sh(inner, "checkout", "-q", "--detach", installed);
+      const { findReviewTargets } = await import("../server/fork/review-copy");
+      const one = [...(await findReviewTargets(tempDir, "Сделано, ветка fix/only-here.")).values()];
+      expect(one.map((t) => [t.repo, t.commit, t.branch])).toEqual([[inner, tip, "fix/only-here"]]);
+      // «main» is in both repositories: no target, every repository at its HEAD.
+      expect((await findReviewTargets(tempDir, "Сделано, ветка main.")).size).toBe(0);
+    });
+
+    it("a separate repository merely mentioned next to work in the workspace gets no copy", async () => {
+      const inner = join(tempDir, "plugins", "inner");
+      const fixed = await commitIn(inner, "code.ts", "inner v1");
+      const app = join(outerDir, "app");
+      const quoted = await commitIn(app, "app.ts", "app v1");
+      const { findReviewTargets } = await import("../server/fork/review-copy");
+      const report = `Сделано: коммит ${fixed.slice(0, 7)}. Проверил на отчёте другой задачи: ${app} @ ${quoted.slice(0, 8)}.`;
+      expect([...(await findReviewTargets(tempDir, report)).values()].map((t) => t.repo)).toEqual([inner]);
+      // Only the separate repository knows a commit: it is copied.
+      expect([...(await findReviewTargets(tempDir, `Работа в ${app}, коммит ${quoted.slice(0, 8)}.`)).values()].map((t) => t.repo)).toEqual([app]);
+    });
+
+    it("a report without commits: the reviewer is told to cut the copy himself and where from", async () => {
+      const { reviewer } = await toReview("Сделано, всё работает.\nПредлагаю следующим: нет");
+      expect(reviewer.prompt).toContain("код не нашёл ни одного коммита");
+      expect(reviewer.prompt).toContain("worktree add --detach");
+    });
+  });
+
   it("83, 84: owner messages — decisions batched per 15 minutes, one per task until answered, exit 3 is «queued», the digest once a day", async () => {
     const db = store.db;
     initOutbox(db);

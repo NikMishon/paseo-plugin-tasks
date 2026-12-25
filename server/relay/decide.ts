@@ -249,8 +249,11 @@ export function decide(s: ChainSnapshot): Action[] {
       const headNow = s.reviewHeads.get(run.id) ?? null;
       if (run.headBefore && headNow && headNow !== run.headBefore) {
         // An automation failure, never the owner's acceptance: the check runs again in a clean copy.
-        close(run, "failed", { detail: "ветка исполнителя изменилась во время проверки", reportCommentId: lastOwn?.id ?? null });
-        journal(`${task.key}: ветка исполнителя изменилась во время проверки — вердикт не принят, проверка повторится в чистой копии.`, `head-changed:${run.id}`, "error", task.id);
+        // With a copy the guard watches only the reviewer's own commits in it (PLG-28).
+        const inCopy = run.headRef?.startsWith('{"copy"') ?? false;
+        const what = inCopy ? "проверяющий коммитил в своей копии во время проверки" : "ветка исполнителя изменилась во время проверки";
+        close(run, "failed", { detail: what, reportCommentId: lastOwn?.id ?? null });
+        journal(`${task.key}: ${what} — вердикт не принят, проверка повторится в чистой копии.`, `head-changed:${run.id}`, "error", task.id);
         failedNow.add(task.id);
       } else if (verdict.verdict === "accepted") {
         close(run, "accepted", { reportCommentId: lastOwn?.id ?? null });
