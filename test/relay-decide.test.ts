@@ -1,0 +1,677 @@
+// Fork tests (FORK.md): relay decider and queue, design/README.md §20.
+// Numbers in test names are the rows of §20.
+import { describe, expect, it } from "vitest";
+import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig } from "../server/relay/config";
+import { choosePreset } from "../server/relay/choose";
+import { buildQueue, decide, pickReviewPreset } from "../server/relay/decide";
+import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
+import { isOwnerYes, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
+import type { RelayRun, ResumeRow } from "../server/relay/state";
+import { dayKey, inWorkHours } from "../server/relay/time";
+
+const NOW = Date.parse("2026-12-26T10:00:00.000Z");
+const iso = (msAgo: number) => new Date(NOW - msAgo).toISOString();
+const MIN = 60_000;
+
+function config(chainPatch: Record<string, unknown> = {}, top: Record<string, unknown> = {}): RelayConfig {
+  const parsed = parseRelayConfig(
+    JSON.stringify({
+      version: 1,
+      notifyCommand: ["notify", "{taskKey}", "{message}"],
+      maxAgents: 3,
+      urgentExtra: 1,
+      ...top,
+      chains: [
+        {
+          id: "factory",
+          mode: "live",
+          projects: ["PLG"],
+          homeTask: "PLG-1",
+          handoff: { preset: "Handoff", fallbackPreset: "Handoff B" },
+          executors: { PLG: { preset: "Dev", fallbackPreset: "Dev B", reviewPresets: ["Review Codex", "Review Claude"] } },
+          ...chainPatch,
+        },
+      ],
+    }),
+  );
+  if (parsed.status !== "ok") throw new Error(parsed.status === "invalid" ? parsed.error : "missing");
+  return parsed.config;
+}
+
+let seq = 0;
+function task(key: string, patch: Partial<TaskView> = {}): TaskView {
+  seq += 1;
+  return {
+    id: `t-${key}`,
+    key,
+    prefix: key.split("-")[0]!,
+    title: `Task ${key}`,
+    status: "todo",
+    priority: "none",
+    position: seq,
+    createdAt: iso(60 * MIN - seq * 1000),
+    updatedAt: iso(30 * MIN),
+    labels: [],
+    stopped: false,
+    threads: [],
+    comments: [],
+    ...patch,
+  };
+}
+
+function comment(patch: Partial<CommentView> & Pick<CommentView, "body">): CommentView {
+  seq += 1;
+  return { id: `c-${seq}`, kind: "agent", authorName: "agent", threadId: null, createdAt: iso(MIN), ...patch };
+}
+
+function run(patch: Partial<RelayRun> & Pick<RelayRun, "role" | "taskId">): RelayRun {
+  seq += 1;
+  return {
+    id: `r-${seq}`,
+    chainId: "factory",
+    agentId: `a-${seq}`,
+    workspaceId: `w-${seq}`,
+    presetName: patch.role === "handoff" ? "Handoff" : patch.role === "reviewer" ? "Review Codex" : "Dev",
+    provider: patch.role === "reviewer" ? "codex" : "claude",
+    attempt: 1,
+    reason: null,
+    startedAt: iso(20 * MIN),
+    endedAt: null,
+    outcome: null,
+    detail: null,
+    reportCommentId: null,
+    suggestion: null,
+    headBefore: null,
+    turns: 0,
+    lastTurn: null,
+    lastTurnAt: null,
+    lastError: null,
+    lastMessage: null,
+    nudgeTurns: null,
+    handedOffTo: null,
+    ...patch,
+  };
+}
+
+const agent = (id: string, status = "running", patch: Partial<LiveAgent> = {}): LiveAgent => ({
+  id,
+  status,
+  pendingPermissionIds: [],
+  provider: "claude",
+  workspaceId: null,
+  updatedAt: iso(MIN),
+  ...patch,
+});
+
+const home = () => task("PLG-1", { status: "backlog", title: "Home" });
+
+function snap(patch: Partial<ChainSnapshot> & { tasks?: TaskView[]; cfg?: RelayConfig } = {}): ChainSnapshot {
+  const cfg = patch.cfg ?? config();
+  const tasks = patch.tasks ?? [];
+  const h = patch.home === undefined ? tasks.find((t) => t.key === "PLG-1") ?? home() : patch.home;
+  const all = h && !tasks.some((t) => t.id === h.id) ? [...tasks, h] : tasks;
+  return {
+    now: NOW,
+    config: cfg,
+    chain: cfg.chains[0] as ChainConfig,
+    state: { chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null },
+    home: h,
+    live: new Map(),
+    openRuns: [],
+    runsToday: [],
+    taskRuns: new Map(),
+    resumes: [],
+    unhandedReports: [],
+    boardWorkingElsewhere: 0,
+    planMtime: null,
+    presets: [
+      { id: "p-dev", name: "Dev", providerId: "claude", fallbackPresetIds: ["p-dev-b"] },
+      { id: "p-dev-b", name: "Dev B", providerId: "codex", fallbackPresetIds: [] },
+      { id: "p-rc", name: "Review Codex", providerId: "codex", fallbackPresetIds: [] },
+      { id: "p-rl", name: "Review Claude", providerId: "claude", fallbackPresetIds: [] },
+      { id: "p-h", name: "Handoff", providerId: "claude", fallbackPresetIds: [] },
+      { id: "p-hb", name: "Handoff B", providerId: "codex", fallbackPresetIds: [] },
+    ],
+    reviewHeads: new Map(),
+    dryRun: false,
+    ...patch,
+    tasks: all,
+  } as ChainSnapshot;
+}
+
+const kinds = (actions: Action[]) => actions.map((a) => a.kind);
+const of = <K extends Action["kind"]>(actions: Action[], kind: K) => actions.filter((a): a is Extract<Action, { kind: K }> => a.kind === kind);
+
+describe("relay: parsing the lines the code reads (§19)", () => {
+  it("reads «Предлагаю следующим», «Первой», «Вердикт» tolerantly", () => {
+    expect(parseSuggestion("Сделано.\n**Предлагаю следующим: plg-7 — нужен API**")).toEqual({ key: "PLG-7", why: "нужен API" });
+    expect(parseSuggestion("Предлагаю следующим: нет")).toEqual({ key: null, why: "" });
+    expect(parseSuggestion("без строки")).toBeNull();
+    expect(parseFirstChoice("Разобрал.\nПервой: PLG-12 — срочно для релиза")).toEqual({ key: "PLG-12", why: "срочно для релиза" });
+    expect(parseFirstChoice("Первой: нет — всё ждёт владельца")).toEqual({ key: null, why: "всё ждёт владельца" });
+    expect(parseFirstChoice("первой будет PLG-3")).toBeNull();
+    expect(parseVerdict("Проверил.\nВердикт: принято")?.verdict).toBe("accepted");
+    expect(parseVerdict("- тест падает\nВердикт: вернуть")?.verdict).toBe("returned");
+    expect(parseVerdict("Вердикт: приемка владельца — видят пользователи")).toEqual({ verdict: "owner", why: "видят пользователи" });
+    expect(parseVerdict("Вердикт принят?")).toBeNull();
+  });
+
+  it("recognises the owner's «да» (decision 9)", () => {
+    for (const yes of ["да", "Да, всё ок", "ок", "OK.", "принято", "одобряю", "approve"]) expect(isOwnerYes(yes)).toBe(true);
+    for (const no of ["дальше так нельзя", "окно не то", "нет", "поправь тест"]) expect(isOwnerYes(no)).toBe(false);
+  });
+
+  it("reads relay.json with comments and checks executors per project", () => {
+    expect(stripJsonComments('{"a": "//not", // c\n "b": 1 /* x */}')).toBe('{"a": "//not", \n "b": 1 }');
+    const bad = parseRelayConfig(JSON.stringify({ version: 1, chains: [{ id: "x", projects: ["DST"], homeTask: "DST-1", handoff: { preset: "H" }, executors: {} }] }));
+    expect(bad.status).toBe("invalid");
+    const ok = config();
+    expect(ok.chains[0]!.concurrency).toBe(1);
+    expect(ok.chains[0]!.limits.maxReworks).toBe(2);
+    expect(ok.skills.executor).toBe("relay-executor");
+  });
+
+  it("knows working hours and the day in the chain's zone", () => {
+    const hours = { timezone: "Europe/Moscow", days: [1, 2, 3, 4, 5], from: "08:00", to: "23:00" };
+    expect(inWorkHours(Date.parse("2026-12-25T10:00:00Z"), hours)).toBe(true); // Fri 13:00 MSK
+    expect(inWorkHours(Date.parse("2026-12-26T10:00:00Z"), hours)).toBe(false); // Saturday
+    expect(inWorkHours(Date.parse("2026-12-25T21:30:00Z"), hours)).toBe(false); // 00:30 MSK
+    expect(dayKey("2026-12-25T22:30:00Z", "Europe/Moscow")).toBe("2026-12-26");
+  });
+});
+
+describe("relay: executor runs", () => {
+  it("1: the executor reported and set In Review → run closed with the report", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5" });
+    const t = task("PLG-5", { status: "in_review", comments: [comment({ threadId: r.agentId, createdAt: iso(5 * MIN), body: "Сделано.\nПредлагаю следующим: PLG-6 — следующий шаг" })] });
+    const actions = decide(snap({ tasks: [t], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, "idle")]]) }));
+    const closeRun = of(actions, "closeRun")[0]!;
+    expect(closeRun).toMatchObject({ runId: r.id, outcome: "reported", suggestion: "PLG-6 — следующий шаг" });
+    expect(closeRun.reportCommentId).toBe(t.comments[0]!.id);
+  });
+
+  it("1: an unread report brings the handoff, and the closed task's review waits for the next pass", () => {
+    const report = run({ role: "executor", taskId: "t-PLG-5", endedAt: iso(MIN), outcome: "reported" });
+    const actions = decide(snap({ tasks: [task("PLG-5", { status: "in_review" })], unhandedReports: [report] }));
+    expect(of(actions, "launchHandoff")[0]).toMatchObject({ presetName: "Handoff", reportRunIds: [report.id] });
+    expect(of(actions, "launchReviewer")).toHaveLength(1);
+  });
+
+  it("1a: Done set by the executor goes back to In Review", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5" });
+    const t = task("PLG-5", { status: "done", comments: [comment({ kind: "system", body: `Status changed to Done by agent (${r.agentId})` })] });
+    const actions = decide(snap({ tasks: [t], openRuns: [r] }));
+    expect(of(actions, "setStatus")[0]).toMatchObject({ taskId: t.id, status: "in_review" });
+    expect(of(actions, "comment")[0]!.body).toContain("Done ставит проверяющий");
+    // Done by the owner stays Done.
+    const byOwner = task("PLG-5", { status: "done", comments: [comment({ kind: "system", body: "Status changed to Done by You" })] });
+    expect(of(decide(snap({ tasks: [byOwner], openRuns: [r] })), "setStatus")).toHaveLength(0);
+  });
+
+  it("2: a question to the owner closes the run; nothing else to do → one sleep notice", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5" });
+    const t = task("PLG-5", { status: "on_hold", labels: ["question"] });
+    const first = decide(snap({ tasks: [t], openRuns: [r] }));
+    expect(of(first, "closeRun")[0]!.outcome).toBe("question");
+    const asleep = decide(snap({ tasks: [t] }));
+    expect(of(asleep, "chainState")[0]!.patch.asleepSince).toBeTruthy();
+    expect(of(asleep, "notify")).toHaveLength(1);
+    const again = decide(snap({ tasks: [t], state: { chainId: "factory", asleepSince: iso(MIN), firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null } }));
+    expect(of(again, "notify")).toHaveLength(0);
+  });
+
+  it("3, 3a: waiting for a permission (or a question tool) → one notice per request, no second agent", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5" });
+    const t = task("PLG-5", { status: "in_progress" });
+    const actions = decide(
+      snap({ tasks: [t, task("PLG-6")], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, "idle", { pendingPermissionIds: ["perm-1"] })]]) }),
+    );
+    expect(of(actions, "notify")[0]!.onceKey).toBe("notify:permission:perm-1");
+    expect(of(actions, "launchExecutor")).toHaveLength(0);
+  });
+
+  const retryResume = (note = "quota exceeded"): ResumeRow => ({ taskId: "t-PLG-5", reason: "retry", workspaceId: "w-1", reportCommentId: null, note, createdAt: iso(MIN) });
+
+  it("4: a failed turn → back to Todo with a retry record; the queue retries once on the fallback; a second failure → owner", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "failed", lastError: "quota exceeded" });
+    const t = task("PLG-5", { status: "in_progress" });
+    const first = decide(snap({ tasks: [t], openRuns: [r] }));
+    expect(of(first, "closeRun")[0]!.outcome).toBe("failed");
+    expect(of(first, "setStatus")[0]).toMatchObject({ taskId: t.id, status: "todo" });
+    expect(of(first, "putResume")[0]!.resume).toMatchObject({ reason: "retry", workspaceId: r.workspaceId, note: "quota exceeded" });
+    expect(of(first, "launchExecutor")).toHaveLength(0); // never inline: limits apply
+    const retry = decide(snap({ tasks: [task("PLG-5")], resumes: [retryResume()] }));
+    expect(of(retry, "launchExecutor")[0]).toMatchObject({ taskId: t.id, presetName: "Dev B", attempt: 2, reason: "retry", retryError: "quota exceeded" });
+    const second = decide(snap({ tasks: [t], openRuns: [{ ...r, attempt: 2 }] }));
+    expect(of(second, "launchExecutor")).toHaveLength(0);
+    expect(of(second, "setStatus")[0]).toMatchObject({ status: "on_hold", addLabels: ["question"] });
+    expect(of(second, "comment")[0]!.body).toContain("две попытки упали");
+    expect(of(second, "notify")).toHaveLength(1);
+  });
+
+  it("4: without a chain fallback the retry takes the preset's own quota fallback", () => {
+    const cfg = config({ executors: { PLG: { preset: "Dev", reviewPresets: [] } } });
+    expect(of(decide(snap({ cfg, tasks: [task("PLG-5")], resumes: [retryResume()] })), "launchExecutor")[0]!.presetName).toBe("Dev B");
+  });
+
+  it("4: a retry obeys concurrency, maxAgents, hours and runsPerTaskPerDay (review blocker 2)", () => {
+    const resumes = [retryResume()];
+    const tasks = [task("PLG-5")];
+    expect(of(decide(snap({ tasks, resumes, cfg: config({ concurrency: 0 }) })), "launchExecutor")).toHaveLength(0);
+    expect(of(decide(snap({ tasks, resumes, cfg: config({}, { maxAgents: 0 }) })), "launchExecutor")).toHaveLength(0);
+    const night = config({ workHours: { timezone: "UTC", from: "20:00", to: "21:00" } });
+    expect(of(decide(snap({ tasks, resumes, cfg: night })), "launchExecutor")).toHaveLength(0);
+    const used = [run({ role: "executor", taskId: "t-PLG-5", endedAt: iso(MIN), outcome: "failed", startedAt: iso(2 * MIN) })];
+    expect(of(decide(snap({ tasks, resumes, runsToday: used, cfg: config({ limits: { runsPerTaskPerDay: 1 } }) })), "launchExecutor")).toHaveLength(0);
+  });
+
+  it("5: upstream Stopped (nudge did not help) → run stuck, comment, one notice, slot free", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5" });
+    const actions = decide(snap({ tasks: [task("PLG-5", { status: "in_progress", stopped: true }), task("PLG-6")], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, "idle")]]) }));
+    expect(of(actions, "closeRun")[0]!.outcome).toBe("stuck");
+    expect(of(actions, "notify")).toHaveLength(1);
+    expect(of(actions, "launchHandoff")).toHaveLength(0); // the report is read on the next pass
+  });
+
+  it("6: a turn ended without a status → after the grace period one «отчитайся» and nudged_at", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "completed", lastTurnAt: iso(3 * MIN), turns: 1 });
+    const t = task("PLG-5", { status: "in_progress" });
+    const live = new Map([[r.agentId!, agent(r.agentId!, "idle")]]);
+    const send = of(decide(snap({ tasks: [t], openRuns: [r], live })), "send")[0]!;
+    expect(send).toMatchObject({ agentId: r.agentId, text: REPORT_REQUEST, onceKey: `report-request:${r.id}`, nudgeTaskId: t.id });
+    const early = decide(snap({ tasks: [t], openRuns: [{ ...r, lastTurnAt: iso(30_000) }], live }));
+    expect(of(early, "send")).toHaveLength(0);
+  });
+
+  it("13: the owner stopped the turn → canceled, slot free", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5", lastTurn: "canceled" });
+    expect(of(decide(snap({ tasks: [task("PLG-5", { status: "in_progress" })], openRuns: [r] })), "closeRun")[0]!.outcome).toBe("canceled");
+  });
+
+  it("14: after a restart, runs whose agents are gone close by the task status", () => {
+    const reported = run({ role: "executor", taskId: "t-PLG-5" });
+    const silent = run({ role: "executor", taskId: "t-PLG-6" });
+    const actions = decide(snap({ tasks: [task("PLG-5", { status: "in_review" }), task("PLG-6", { status: "in_progress" })], openRuns: [reported, silent] }));
+    expect(of(actions, "closeRun").map((a) => [a.runId, a.outcome])).toEqual([
+      [reported.id, "reported"],
+      [silent.id, "silent"],
+    ]);
+  });
+});
+
+describe("relay: queue, limits and sleep", () => {
+  it("7: a sleeping chain wakes when work appears", () => {
+    const asleep = { chainId: "factory", asleepSince: iso(60 * MIN), firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null };
+    const actions = decide(snap({ tasks: [task("PLG-5")], state: asleep }));
+    expect(of(actions, "launchExecutor")).toHaveLength(1);
+    expect(of(actions, "chainState").some((a) => a.patch.asleepSince === null)).toBe(true);
+  });
+
+  it("8: a free slot and a non-empty queue → executor without a handoff", () => {
+    const actions = decide(snap({ tasks: [task("PLG-5")] }));
+    expect(of(actions, "launchHandoff")).toHaveLength(0);
+    expect(of(actions, "launchExecutor")[0]).toMatchObject({ taskId: "t-PLG-5", presetName: "Dev", reason: "queue" });
+  });
+
+  it("9: outside working hours, daily limit, maxAgents → pause, no launch", () => {
+    const night = config({ workHours: { timezone: "UTC", days: [1, 2, 3, 4, 5, 6, 7], from: "12:00", to: "18:00" } });
+    const hours = decide(snap({ cfg: night, tasks: [task("PLG-5")] }));
+    expect(of(hours, "launchExecutor")).toHaveLength(0);
+    expect(of(hours, "notify")).toHaveLength(0);
+    expect(of(hours, "journal").some((a) => a.text.includes("нерабочие часы"))).toBe(true);
+
+    const limited = config({ limits: { launchesPerDay: 1 } });
+    const spent = decide(snap({ cfg: limited, tasks: [task("PLG-5")], runsToday: [run({ role: "executor", taskId: "t-PLG-9", endedAt: iso(MIN) })] }));
+    expect(of(spent, "launchExecutor")).toHaveLength(0);
+    expect(of(spent, "notify")[0]!.onceKey).toContain("pause:launches");
+
+    const full = decide(snap({ tasks: [task("PLG-5")], boardWorkingElsewhere: 3 }));
+    expect(of(full, "launchExecutor")).toHaveLength(0);
+  });
+
+  it("16: an agent on a chain task started outside the relay counts as working", () => {
+    const busy = task("PLG-5", { status: "in_progress", threads: [{ threadId: "manual", liveStatus: "working", workspaceId: null, presetName: "Dev", attachedAt: iso(MIN) }] });
+    const actions = decide(snap({ tasks: [busy, task("PLG-6")], live: new Map([["manual", agent("manual")]]) }));
+    expect(of(actions, "launchExecutor")).toHaveLength(0);
+  });
+
+  it("17, 18: concurrency is read each pass; two free slots take two of three", () => {
+    const two = config({ concurrency: 2 });
+    const actions = decide(snap({ cfg: two, tasks: [task("PLG-5"), task("PLG-6"), task("PLG-7")] }));
+    expect(of(actions, "launchExecutor").map((a) => a.taskId)).toEqual(["t-PLG-5", "t-PLG-6"]);
+    // Lowered below the number at work: nobody is stopped, nobody new starts.
+    const r1 = run({ role: "executor", taskId: "t-PLG-5" });
+    const r2 = run({ role: "executor", taskId: "t-PLG-6" });
+    const live = new Map([r1, r2].map((r) => [r.agentId!, agent(r.agentId!)]));
+    const lowered = decide(snap({ tasks: [task("PLG-5", { status: "in_progress" }), task("PLG-6", { status: "in_progress" }), task("PLG-7")], openRuns: [r1, r2], live }));
+    expect(kinds(lowered)).not.toContain("launchExecutor");
+    expect(of(lowered, "closeRun")).toHaveLength(0);
+  });
+
+  it("22, 23: an urgent bug may take a slot over the limits, at most urgentExtra of them", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5" });
+    const live = new Map([[r.agentId!, agent(r.agentId!)]]);
+    const tasks = [task("PLG-5", { status: "in_progress" }), task("PLG-6", { labels: ["urgent", "bug"] }), task("PLG-7")];
+    const actions = decide(snap({ tasks, openRuns: [r], live, boardWorkingElsewhere: 2 }));
+    expect(of(actions, "launchExecutor").map((a) => [a.taskId, a.urgent])).toEqual([["t-PLG-6", true]]);
+
+    const u = run({ role: "executor", taskId: "t-PLG-6" });
+    const live2 = new Map([r, u].map((x) => [x.agentId!, agent(x.agentId!)]));
+    const second = decide(snap({ tasks: [task("PLG-5", { status: "in_progress" }), task("PLG-6", { status: "in_progress" }), task("PLG-8", { labels: ["urgent"] })], openRuns: [r, u], live: live2 }));
+    expect(of(second, "launchExecutor")).toHaveLength(0);
+  });
+
+  it("24: queue order — urgent → reviews → continuations → «Первой» → priority → board order", () => {
+    const resume: ResumeRow = { taskId: "t-PLG-4", reason: "rework", workspaceId: "w-x", reportCommentId: null, note: null, createdAt: iso(MIN) };
+    const s = snap({
+      tasks: [
+        task("PLG-2", { priority: "high" }),
+        task("PLG-3", { priority: "low" }),
+        task("PLG-4", { labels: ["rework"] }),
+        task("PLG-5", { status: "in_review" }),
+        task("PLG-6", { labels: ["urgent"] }),
+        task("PLG-7", { priority: "none" }),
+        task("PLG-8", { labels: ["question"] }),
+        task("PLG-9", { labels: ["epic"] }),
+      ],
+      resumes: [resume],
+      state: { chainId: "factory", asleepSince: null, firstTaskId: "t-PLG-7", planMtimeSeen: null, lastJournal: null, refillSeen: null },
+    });
+    expect(buildQueue(s).map((i) => `${i.task.key}:${i.kind}`)).toEqual([
+      "PLG-6:executor",
+      "PLG-5:reviewer",
+      "PLG-4:executor",
+      "PLG-7:executor",
+      "PLG-2:executor",
+      "PLG-3:executor",
+    ]);
+  });
+
+  it("runsPerTaskPerDay keeps a task from going round in circles", () => {
+    const today = [1, 2, 3].map(() => run({ role: "executor", taskId: "t-PLG-5", endedAt: iso(MIN), outcome: "failed" }));
+    expect(buildQueue(snap({ tasks: [task("PLG-5")], runsToday: today }))).toHaveLength(0);
+  });
+
+  it("68: the home task is a service task in Backlog, never On Hold", () => {
+    for (const status of ["in_progress", "on_hold", "todo", "in_review"] as const) {
+      const actions = decide(snap({ tasks: [task("PLG-1", { status, title: "Home" })] }));
+      expect(of(actions, "setStatus")[0]).toMatchObject({ taskId: "t-PLG-1", status: "backlog" });
+      expect(of(actions, "journal").some((j) => j.event === "status" && j.text.includes("Backlog"))).toBe(true);
+    }
+    expect(of(decide(snap({ tasks: [task("PLG-1", { status: "backlog", title: "Home" })] })), "setStatus")).toHaveLength(0);
+  });
+
+  it("manual pause and missing home do nothing but one journal line", () => {
+    expect(kinds(decide(snap({ cfg: config({ paused: true }), tasks: [task("PLG-5")] })))).toEqual(["journal"]);
+    expect(kinds(decide(snap({ tasks: [task("PLG-5")], home: null })))).toEqual(["journal"]);
+  });
+});
+
+describe("relay: handoff", () => {
+  const live = (r: RelayRun, status = "idle") => new Map([[r.agentId!, agent(r.agentId!, status)]]);
+
+  it("10: «Первой: нет» and an empty queue → choice recorded, agent archived, sleep", () => {
+    const r = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "completed", turns: 1, lastMessage: "Смотрел план.\nПервой: нет — всё ждёт владельца" });
+    const actions = decide(snap({ openRuns: [r], live: live(r) }));
+    expect(of(actions, "closeRun")[0]).toMatchObject({ outcome: "choice", suggestion: "нет" });
+    // One workspace per card: the home task's workspace stays for the next handoff.
+    expect(of(actions, "archiveAgent")[0]).toMatchObject({ agentId: r.agentId, archiveOwnWorkspace: false });
+  });
+
+  it("12: a valid choice goes first; an unfit one is ignored with a journal line", () => {
+    const ok = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "completed", lastMessage: "Первой: PLG-7 — разблокирует релиз" });
+    const tasks = [task("PLG-5", { priority: "high" }), task("PLG-7"), task("PLG-8", { status: "done" })];
+    const good = decide(snap({ tasks, openRuns: [ok], live: live(ok) }));
+    expect(of(good, "chainState").find((a) => "firstTaskId" in a.patch)!.patch.firstTaskId).toBe("t-PLG-7");
+    const bad = run({ ...ok, id: "r-bad", lastMessage: "Первой: PLG-8" });
+    const unfit = decide(snap({ tasks, openRuns: [bad], live: live(bad) }));
+    expect(of(unfit, "journal").some((a) => a.text.includes("не подходит"))).toBe(true);
+    expect(of(unfit, "chainState").find((a) => "firstTaskId" in a.patch)!.patch.firstTaskId).toBeNull();
+  });
+
+  it("11: the handoff failed → one retry on its fallback; failed again → notice", () => {
+    const r = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "failed", lastError: "boom" });
+    const first = decide(snap({ openRuns: [r] }));
+    expect(of(first, "launchHandoff")[0]).toMatchObject({ presetName: "Handoff B", attempt: 2, retryOfRunId: r.id });
+    const second = decide(snap({ openRuns: [{ ...r, attempt: 2 }] }));
+    expect(of(second, "launchHandoff")).toHaveLength(0);
+    expect(of(second, "notify")).toHaveLength(1);
+  });
+
+  it("11: a handoff silent past the timeout counts as failed", () => {
+    const r = run({ role: "handoff", taskId: "t-PLG-1", startedAt: iso(20 * MIN) });
+    expect(of(decide(snap({ openRuns: [r], live: live(r, "running") })), "closeRun")[0]!.outcome).toBe("failed");
+  });
+
+  it("25: while the handoff works, ordinary executors wait; urgent bugs and reviews start", () => {
+    const r = run({ role: "handoff", taskId: "t-PLG-1", startedAt: iso(MIN) });
+    const tasks = [task("PLG-5"), task("PLG-6", { labels: ["urgent"] }), task("PLG-7", { status: "in_review" })];
+    const actions = decide(snap({ cfg: config({ concurrency: 3 }), tasks, openRuns: [r], live: live(r, "running") }));
+    expect(of(actions, "launchExecutor").map((a) => a.taskId)).toEqual(["t-PLG-6"]);
+    expect(of(actions, "launchReviewer").map((a) => a.taskId)).toEqual(["t-PLG-7"]);
+  });
+
+  it("the plan file changed → a handoff", () => {
+    const actions = decide(snap({ cfg: config({ planFile: "/tmp/PLAN.md" }), planMtime: 42 }));
+    expect(of(actions, "launchHandoff")[0]!.planMtime).toBe(42);
+  });
+});
+
+describe("relay: review in In Review (§14)", () => {
+  const reviewerRun = (patch: Partial<RelayRun> = {}) => run({ role: "reviewer", taskId: "t-PLG-5", ...patch });
+  const inReview = (comments: CommentView[] = [], patch: Partial<TaskView> = {}) =>
+    task("PLG-5", { status: "in_review", comments: [comment({ kind: "system", body: "Status changed to In Review by agent (a-x)", createdAt: iso(30 * MIN) }), ...comments], ...patch });
+
+  it("26, 26a: any task in In Review gets a reviewer of another provider, in the executor's workspace", () => {
+    const exec = run({ role: "executor", taskId: "t-PLG-5", endedAt: iso(25 * MIN), outcome: "reported", provider: "claude", workspaceId: "w-exec", reportCommentId: "c-rep" });
+    const actions = decide(snap({ tasks: [inReview()], taskRuns: new Map([["t-PLG-5", [exec]]]) }));
+    expect(of(actions, "launchReviewer")[0]).toMatchObject({ taskId: "t-PLG-5", presetName: "Review Codex", executorWorkspaceId: "w-exec", reportCommentId: "c-rep", round: 1 });
+    const fromCodex = decide(snap({ tasks: [inReview()], taskRuns: new Map([["t-PLG-5", [{ ...exec, provider: "codex" }]]]) }));
+    expect(of(fromCodex, "launchReviewer")[0]!.presetName).toBe("Review Claude");
+    expect(pickReviewPreset(["Only"], "claude", () => ({ providerId: "claude" }))).toBe("Only");
+  });
+
+  it("26b: no review presets → straight to the owner's acceptance", () => {
+    const cfg = config({ executors: { PLG: { preset: "Dev", reviewPresets: [] } } });
+    expect(of(decide(snap({ cfg, tasks: [inReview()] })), "ownerAcceptance")).toHaveLength(1);
+  });
+
+  it("27: «Вердикт: принято» → Done, reviewer archived but not the executor's workspace", () => {
+    const r = reviewerRun();
+    const t = inReview([comment({ threadId: r.agentId, body: "Тесты 40/40.\nВердикт: принято" })]);
+    const actions = decide(snap({ tasks: [t], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!, "idle")]]) }));
+    expect(of(actions, "closeRun")[0]!.outcome).toBe("accepted");
+    expect(of(actions, "setStatus")[0]).toMatchObject({ status: "done", removeLabels: ["rework"] });
+    expect(of(actions, "archiveAgent")[0]!.archiveOwnWorkspace).toBe(false);
+  });
+
+  it("27a: «приёмка владельца» → approve and one notice; then «да» → Done, remarks → rework, label removed → Done", () => {
+    const r = reviewerRun();
+    const t = inReview([comment({ threadId: r.agentId, body: "Вердикт: приёмка владельца — видят пользователи" })]);
+    const actions = decide(snap({ tasks: [t], openRuns: [r] }));
+    expect(of(actions, "setStatus")[0]!.addLabels).toEqual(["approve"]);
+    expect(of(actions, "notify")).toHaveLength(1);
+
+    const done = { ...r, endedAt: iso(10 * MIN), outcome: "owner" as const, startedAt: iso(20 * MIN) };
+    const runs = new Map([["t-PLG-5", [done]]]);
+    const yes = decide(snap({ tasks: [inReview([comment({ kind: "user", body: "Да", createdAt: iso(MIN) })], { labels: ["approve"] })], taskRuns: runs }));
+    expect(of(yes, "setStatus")[0]).toMatchObject({ status: "done" });
+    const remarks = decide(snap({ tasks: [inReview([comment({ kind: "user", body: "Кнопка не та", createdAt: iso(MIN) })], { labels: ["approve"] })], taskRuns: runs }));
+    expect(of(remarks, "setStatus")[0]).toMatchObject({ status: "todo", addLabels: ["rework"], removeLabels: ["approve"] });
+    expect(of(remarks, "putResume")[0]!.resume.reason).toBe("owner-rework");
+    const removed = decide(snap({ tasks: [inReview()], taskRuns: runs }));
+    expect(of(removed, "setStatus")[0]).toMatchObject({ status: "done" });
+    const waiting = decide(snap({ tasks: [inReview([], { labels: ["approve"] })], taskRuns: runs }));
+    expect(of(waiting, "setStatus")).toHaveLength(0);
+    expect(of(waiting, "launchReviewer")).toHaveLength(0);
+  });
+
+  it("28: «Вердикт: вернуть» → Todo + rework + continuation in the same workspace, first in the queue", () => {
+    const exec = run({ role: "executor", taskId: "t-PLG-5", endedAt: iso(25 * MIN), outcome: "reported", workspaceId: "w-exec", reportCommentId: "c-rep" });
+    const r = reviewerRun();
+    const verdict = comment({ threadId: r.agentId, body: "- тест не покрывает пустой ввод\nВердикт: вернуть" });
+    const actions = decide(snap({ tasks: [inReview([verdict])], openRuns: [r], taskRuns: new Map([["t-PLG-5", [exec]]]) }));
+    expect(of(actions, "setStatus")[0]).toMatchObject({ status: "todo", addLabels: ["rework"] });
+    expect(of(actions, "putResume")[0]!.resume).toMatchObject({ reason: "rework", workspaceId: "w-exec", reportCommentId: "c-rep", note: verdict.id });
+
+    const resume: ResumeRow = { taskId: "t-PLG-5", reason: "rework", workspaceId: "w-exec", reportCommentId: "c-rep", note: verdict.id, createdAt: iso(MIN) };
+    const next = decide(snap({ tasks: [task("PLG-5", { labels: ["rework"] }), task("PLG-6", { priority: "urgent" })], resumes: [resume] }));
+    expect(of(next, "launchExecutor")[0]).toMatchObject({ taskId: "t-PLG-5", reason: "resume", resume });
+  });
+
+  it("28a: the third «вернуть» starts no new round: question with the history, one notice", () => {
+    const returned = [1, 2].map((n) => run({ role: "reviewer", taskId: "t-PLG-5", endedAt: iso((50 - n) * MIN), outcome: "returned", reportCommentId: `c-ret-${n}` }));
+    const r = reviewerRun();
+    const actions = decide(snap({ tasks: [inReview([comment({ threadId: r.agentId, body: "Вердикт: вернуть" })])], openRuns: [r], taskRuns: new Map([["t-PLG-5", returned]]) }));
+    expect(of(actions, "setStatus")[0]).toMatchObject({ status: "on_hold", addLabels: ["question"] });
+    expect(of(actions, "comment")[0]!.body).toContain("c-ret-1");
+    expect(of(actions, "putResume")).toHaveLength(0);
+    expect(of(actions, "notify")).toHaveLength(1);
+  });
+
+  it("28b: the reviewer changed the branch HEAD → verdict not taken, owner decides", () => {
+    const r = reviewerRun({ headBefore: "aaa" });
+    const t = inReview([comment({ threadId: r.agentId, body: "Вердикт: принято" })]);
+    const actions = decide(snap({ tasks: [t], openRuns: [r], reviewHeads: new Map([[r.id, "bbb"]]) }));
+    expect(of(actions, "closeRun")[0]!.outcome).toBe("owner");
+    expect(of(actions, "setStatus")[0]!.addLabels).toEqual(["approve"]);
+  });
+
+  it("28c, 28d: no verdict → one reminder; still none → retry on the next preset; failed twice → owner", () => {
+    const r = reviewerRun({ lastTurn: "completed", turns: 1 });
+    const live = new Map([[r.agentId!, agent(r.agentId!, "idle")]]);
+    const ask = decide(snap({ tasks: [inReview()], openRuns: [r], live }));
+    expect(of(ask, "send")[0]).toMatchObject({ text: VERDICT_REQUEST, nudgeRunId: r.id, nudgeTurns: 1 });
+    const still = decide(snap({ tasks: [inReview()], openRuns: [{ ...r, nudgeTurns: 1, turns: 2 }], live }));
+    expect(of(still, "closeRun")[0]).toMatchObject({ outcome: "failed", detail: "нет вердикта после напоминания" });
+    expect(of(still, "launchReviewer")).toHaveLength(0); // the retry goes through the queue
+    const failed = { ...r, endedAt: iso(MIN), outcome: "failed" as const };
+    const retry = decide(snap({ tasks: [inReview()], taskRuns: new Map([["t-PLG-5", [failed]]]) }));
+    expect(of(retry, "launchReviewer")[0]).toMatchObject({ presetName: "Review Claude", attempt: 2 });
+    const twice = decide(snap({ tasks: [inReview()], openRuns: [{ ...r, attempt: 2, lastTurn: "failed" }], taskRuns: new Map([["t-PLG-5", [failed]]]) }));
+    expect(of(twice, "ownerAcceptance")).toHaveLength(1);
+  });
+
+  it("28c: reminded, but no new turn ever comes → the reviewer fails after handoffTimeoutMinutes (review blocker 4)", () => {
+    const r = reviewerRun({ lastTurn: "completed", turns: 1, nudgeTurns: 1, lastTurnAt: iso(2 * 60 * MIN) });
+    const live = new Map([[r.agentId!, agent(r.agentId!, "idle")]]);
+    expect(of(decide(snap({ tasks: [inReview()], openRuns: [r], live })), "closeRun")[0]).toMatchObject({ outcome: "failed" });
+    const fresh = { ...r, lastTurnAt: iso(MIN) };
+    expect(of(decide(snap({ tasks: [inReview()], openRuns: [fresh], live })), "closeRun")).toHaveLength(0);
+  });
+
+  it("a finished review is not repeated; a failed one (launch error too) is retried once, then the owner (review blocker 3)", () => {
+    const done = run({ role: "reviewer", taskId: "t-PLG-5", startedAt: iso(20 * MIN), endedAt: iso(15 * MIN), outcome: "canceled" });
+    expect(buildQueue(snap({ tasks: [inReview()], taskRuns: new Map([["t-PLG-5", [done]]]) }))).toHaveLength(0);
+    const launchError = run({ role: "reviewer", taskId: "t-PLG-5", agentId: null, startedAt: iso(20 * MIN), endedAt: iso(20 * MIN), outcome: "failed", detail: "запуск не удался" });
+    expect(of(decide(snap({ tasks: [inReview()], taskRuns: new Map([["t-PLG-5", [launchError]]]) })), "launchReviewer")[0]).toMatchObject({ attempt: 2 });
+    const two = [launchError, { ...launchError, id: "r-x", attempt: 2 }];
+    const owner = decide(snap({ tasks: [inReview()], taskRuns: new Map([["t-PLG-5", two]]) }));
+    expect(of(owner, "launchReviewer")).toHaveLength(0);
+    expect(of(owner, "ownerAcceptance")).toHaveLength(1);
+  });
+
+  it("a failed handoff is retried once through the limits, also after a restart", () => {
+    const failed = run({ role: "handoff", taskId: "t-PLG-1", endedAt: iso(MIN), outcome: "failed" });
+    const retry = of(decide(snap({ taskRuns: new Map([["t-PLG-1", [failed]]]) })), "launchHandoff")[0]!;
+    expect(retry).toMatchObject({ attempt: 2, presetName: "Handoff B", retryOfRunId: failed.id });
+    const night = config({ workHours: { timezone: "UTC", from: "20:00", to: "21:00" } });
+    expect(of(decide(snap({ cfg: night, taskRuns: new Map([["t-PLG-1", [failed]]]) })), "launchHandoff")).toHaveLength(0);
+    const second = { ...failed, id: "r-y", attempt: 2, startedAt: iso(30 * 1000) };
+    expect(of(decide(snap({ taskRuns: new Map([["t-PLG-1", [failed, second]]]) })), "launchHandoff")).toHaveLength(0);
+  });
+});
+
+describe("relay: one preset choice point, Todo refill, feed events (§19a–§19c)", () => {
+  const ctx = () => {
+    const s = snap();
+    return { chain: s.chain, presets: s.presets };
+  };
+
+  it("59: every launch takes its preset from choosePreset, with the reason", () => {
+    expect(choosePreset({ role: "executor", prefix: "PLG", attempt: 1 }, ctx())).toMatchObject({ presetName: "Dev", providerId: "claude", why: "заготовка проекта PLG" });
+    expect(choosePreset({ role: "executor", prefix: "PLG", attempt: 2, previous: "Dev" }, ctx())).toMatchObject({ presetName: "Dev B" });
+    expect(choosePreset({ role: "executor", prefix: "DST", attempt: 1 }, ctx())).toBe("no-project");
+    expect(choosePreset({ role: "reviewer", prefix: "PLG", attempt: 1, avoidProvider: "codex/gpt-6" }, ctx())).toMatchObject({ presetName: "Review Claude", why: expect.stringContaining("другой провайдер") });
+    expect(choosePreset({ role: "reviewer", prefix: "PLG", attempt: 2, previous: "Review Codex" }, ctx())).toMatchObject({ presetName: "Review Claude" });
+    expect(choosePreset({ role: "handoff", attempt: 1 }, ctx())).toMatchObject({ presetName: "Handoff" });
+    expect(choosePreset({ role: "handoff", attempt: 2 }, ctx())).toMatchObject({ presetName: "Handoff B" });
+    // No configured fallback: the preset's own first quota fallback, else the same one.
+    const own = config({ executors: { PLG: { preset: "Dev" } }, handoff: { preset: "Handoff" } }).chains[0]!;
+    expect(choosePreset({ role: "executor", prefix: "PLG", attempt: 2 }, { chain: own, presets: ctx().presets })).toMatchObject({ presetName: "Dev B" });
+    expect(choosePreset({ role: "handoff", attempt: 2 }, { chain: own, presets: ctx().presets })).toMatchObject({ presetName: "Handoff" });
+    expect(choosePreset({ role: "reviewer", prefix: "PLG", attempt: 1 }, { chain: own, presets: ctx().presets })).toBe("no-reviewer");
+
+    const launch = of(decide(snap({ tasks: [task("PLG-5")] })), "launchExecutor")[0]!;
+    expect(launch).toMatchObject({ presetName: "Dev", why: "заготовка проекта PLG" });
+  });
+
+  const backlogBoard = () => [task("PLG-5"), task("PLG-6", { status: "backlog" }), task("PLG-7", { status: "backlog", labels: ["later"] })];
+
+  it("60: Todo below todoMin with Backlog work → the handoff is woken with the count", () => {
+    const actions = decide(snap({ tasks: backlogBoard() }));
+    const handoff = of(actions, "launchHandoff")[0]!;
+    expect(handoff.refill).toEqual({ todo: 1, min: 3 });
+    expect(of(actions, "launchExecutor")).toHaveLength(0); // the handoff's pass comes first
+    // Enough in Todo, or todoMin 0 → no refill.
+    expect(of(decide(snap({ tasks: [...backlogBoard(), task("PLG-8"), task("PLG-9")] })), "launchHandoff")).toHaveLength(0);
+    expect(of(decide(snap({ tasks: backlogBoard(), cfg: config({ todoMin: 0 }) })), "launchHandoff")).toHaveLength(0);
+  });
+
+  it("61: once a handoff saw this Todo/Backlog, it is not woken again until something changes", () => {
+    const tasks = backlogBoard();
+    const handoffRun = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "completed", lastMessage: "Из бэклога: PLG-6 — нужна по плану\nПервой: нет" });
+    const closing = decide(snap({ tasks, openRuns: [handoffRun] }));
+    const seen = of(closing, "chainState").find((a) => "refillSeen" in a.patch)!.patch.refillSeen!;
+    expect(seen).toBeTruthy();
+    expect(of(closing, "launchHandoff")).toHaveLength(0);
+    const state = { chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: seen };
+    const quiet = decide(snap({ tasks, state }));
+    expect(of(quiet, "launchHandoff")).toHaveLength(0);
+    expect(of(quiet, "launchExecutor")).toHaveLength(1);
+    // A new Backlog task changes the fingerprint → woken again.
+    expect(of(decide(snap({ tasks: [...tasks, task("PLG-10", { status: "backlog" })], state })), "launchHandoff")).toHaveLength(1);
+    // So does a different todoMin.
+    expect(of(decide(snap({ tasks, state, cfg: config({ todoMin: 2 }) })), "launchHandoff")).toHaveLength(1);
+  });
+
+  it("62: only `later` tasks in Backlog → no refill, the chain may sleep", () => {
+    const actions = decide(snap({ tasks: [task("PLG-7", { status: "backlog", labels: ["later"] })] }));
+    expect(of(actions, "launchHandoff")).toHaveLength(0);
+    expect(of(actions, "chainState").some((a) => a.patch.asleepSince)).toBe(true);
+  });
+
+  it("63: «Из бэклога: KEY — почему» lines become backlog events, once per key", () => {
+    expect(parseBacklogPicks("Разобрал.\n- Из бэклога: plg-6 — нужна по плану\n**Из беклога:** PLG-8 — снялась причина\nПервой: PLG-6")).toEqual([
+      { key: "PLG-6", why: "нужна по плану" },
+      { key: "PLG-8", why: "снялась причина" },
+    ]);
+    const handoffRun = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "completed", lastMessage: "Из бэклога: PLG-6 — нужна по плану\nИз бэклога: PLG-6 — повтор\nПервой: нет" });
+    const journals = of(decide(snap({ tasks: backlogBoard(), openRuns: [handoffRun] })), "journal").filter((j) => j.event === "backlog");
+    expect(journals).toEqual([expect.objectContaining({ text: "Из бэклога: PLG-6 — нужна по плану.", taskId: "t-PLG-6", actor: handoffRun.agentId })]);
+  });
+});
+
+describe("relay: blocked tasks stay in Todo, On Hold only for people (owner's correction to decision 14)", () => {
+  it("65: Todo with `waiting` or `rethink` is not queued and not counted for todoMin", () => {
+    const tasks = [task("PLG-5", { labels: ["waiting"] }), task("PLG-6", { labels: ["rethink"] }), task("PLG-7")];
+    expect(buildQueue(snap({ tasks })).map((i) => i.task.key)).toEqual(["PLG-7"]);
+    // Two of three Todo tasks are blocked: below todoMin 2 → refill from Backlog.
+    const withBacklog = [...tasks, task("PLG-8", { status: "backlog" })];
+    expect(of(decide(snap({ tasks: withBacklog, cfg: config({ todoMin: 2 }) })), "launchHandoff")[0]!.refill).toEqual({ todo: 1, min: 2 });
+  });
+
+  it("66: the executor marked its task `waiting` and put it back to Todo → run closed as waiting, report to the handoff", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5", agentId: "a-5" });
+    const t = task("PLG-5", { labels: ["waiting"], comments: [comment({ body: "Ждёт PLG-9: нужен API.\nПредлагаю следующим: PLG-9", threadId: "a-5", createdAt: iso(MIN) })] });
+    const closeAction = of(decide(snap({ tasks: [t], openRuns: [r] })), "closeRun")[0]!;
+    expect(closeAction).toMatchObject({ outcome: "waiting", suggestion: "PLG-9" });
+  });
+
+  it("67: an agent started by hand on a blocked task keeps its place, one note in the feed", () => {
+    const t = task("PLG-5", { status: "in_progress", labels: ["waiting"], threads: [{ threadId: "m-1", liveStatus: "working", workspaceId: null, presetName: "Dev", attachedAt: iso(MIN) }] });
+    const actions = decide(snap({ tasks: [t, task("PLG-6")], live: new Map([["m-1", agent("m-1")]]) }));
+    expect(of(actions, "launchExecutor")).toHaveLength(0); // concurrency 1 is taken
+    expect(of(actions, "journal").filter((j) => j.onceKey === "manual-blocked:t-PLG-5:m-1")).toHaveLength(1);
+  });
+});

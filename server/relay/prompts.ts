@@ -1,0 +1,160 @@
+// Short instructions (task key, skill, facts only the code knows) and tolerant
+// parsing of the lines the code reads (design/README.md §9, §10, §14, §19).
+// Rules for the roles live in skills, not here.
+
+// JS \b is ASCII-only, so Cyrillic words need explicit boundaries.
+const END = String.raw`(?=$|[\s.,;:!?)\]»"'—–-])`;
+const KEY = String.raw`[A-Za-z][A-Za-z0-9]{0,9}-\d+`;
+
+const lines = (text: string) => text.split(/\r?\n/).map((line) => line.replace(/[*_`>]/g, "").trim());
+
+function lastMatch(text: string, pattern: RegExp): RegExpMatchArray | null {
+  let found: RegExpMatchArray | null = null;
+  for (const line of lines(text)) {
+    const match = line.match(pattern);
+    if (match) found = match;
+  }
+  return found;
+}
+
+export interface KeyChoice {
+  key: string | null;
+  why: string;
+}
+
+const choice = (match: RegExpMatchArray | null): KeyChoice | null => {
+  if (!match) return null;
+  const value = match[1]!;
+  const why = (match[2] ?? "").replace(/^[\s—–:-]+/, "").trim();
+  return /^нет$/i.test(value) ? { key: null, why } : { key: value.toUpperCase(), why };
+};
+
+// «Предлагаю следующим: PLG-7 — почему» / «Предлагаю следующим: нет»
+export function parseSuggestion(text: string): KeyChoice | null {
+  return choice(lastMatch(text, new RegExp(String.raw`предлагаю\s+следующ\S*\s*:?\s*(${KEY}|нет)${END}(.*)$`, "i")));
+}
+
+// «Первой: PLG-7 — почему» / «Первой: нет»
+export function parseFirstChoice(text: string): KeyChoice | null {
+  return choice(lastMatch(text, new RegExp(String.raw`^первой\s*:\s*(${KEY}|нет)${END}(.*)$`, "i")));
+}
+
+// «Из бэклога: PLG-7 — почему», one line per task the handoff moved to Todo (§19b).
+export function parseBacklogPicks(text: string): { key: string; why: string }[] {
+  const pattern = new RegExp(String.raw`^[-•*\d.)\s]*из\s+б[эе]клога\s*:\s*(${KEY})${END}(.*)$`, "i");
+  const out: { key: string; why: string }[] = [];
+  for (const line of lines(text)) {
+    const picked = choice(line.match(pattern));
+    if (picked?.key) out.push({ key: picked.key, why: picked.why });
+  }
+  return out;
+}
+
+export type Verdict = "accepted" | "returned" | "owner";
+
+// «Вердикт: принято» / «Вердикт: вернуть» / «Вердикт: приёмка владельца — почему»
+export function parseVerdict(text: string): { verdict: Verdict; why: string } | null {
+  const match = lastMatch(text, new RegExp(String.raw`^вердикт\s*:\s*(принято|принята|вернуть|при[её]мка\s+владельца)${END}(.*)$`, "i"));
+  if (!match) return null;
+  const word = match[1]!.toLowerCase();
+  const verdict: Verdict = word.startsWith("принят") ? "accepted" : word.startsWith("вернуть") ? "returned" : "owner";
+  return { verdict, why: (match[2] ?? "").replace(/^[\s—–:-]+/, "").trim() };
+}
+
+// The owner's «да» (decision 9): a comment that starts with one of these words.
+export function isOwnerYes(body: string): boolean {
+  return new RegExp(String.raw`^\s*(да|ок|ok|okay|принято|одобряю|approve|approved)${END}`, "i").test(body);
+}
+
+export interface ExecutorPromptInput {
+  chain: string;
+  key: string;
+  skill: string;
+  retryError?: string | null;
+  resume?: { reason: string; reportCommentId: string | null; note: string | null; sameWorkspace: boolean } | null;
+}
+
+const RESUME_REASONS: Record<string, string> = {
+  rework: "проверяющий вернул задачу на доработку",
+  "owner-rework": "владелец вернул задачу с замечаниями",
+  waiting: "дождались блокирующих задач",
+  rethink: "блокирующую задачу отменили — пересмотри задачу",
+};
+
+export function executorInstructions(input: ExecutorPromptInput): string {
+  const out = [`Задача ${input.key}, эстафета «${input.chain}». Работай по навыку \`${input.skill}\`.`];
+  if (input.retryError) {
+    out.push(`Это повтор: прошлая попытка упала с ошибкой «${input.retryError}».`);
+  }
+  if (input.resume) {
+    const reason = RESUME_REASONS[input.resume.reason] ?? input.resume.reason;
+    out.push(
+      `Продолжение: ${reason}.` +
+        (input.resume.note ? ` Замечания — комментарий ${input.resume.note}.` : "") +
+        (input.resume.reportCommentId ? ` Отчёт прошлого исполнителя — комментарий ${input.resume.reportCommentId}.` : "") +
+        (input.resume.sameWorkspace
+          ? " Рабочее место и ветка те же: продолжи ветку, не начинай заново."
+          : " Рабочее место прошлого исполнителя недоступно: найди его ветку в отчёте и продолжи её."),
+    );
+  }
+  return out.join("\n");
+}
+
+export interface ReviewerPromptInput {
+  chain: string;
+  key: string;
+  skill: string;
+  round: number;
+  maxRounds: number;
+  reportCommentId: string | null;
+  workspaceDirectory: string | null;
+}
+
+export function reviewerInstructions(input: ReviewerPromptInput): string {
+  return [
+    `Задача ${input.key}, эстафета «${input.chain}». Ты проверяющий: работай по навыку \`${input.skill}\`.`,
+    `Круг проверки ${input.round} из ${input.maxRounds}.` +
+      (input.reportCommentId ? ` Отчёт исполнителя — комментарий ${input.reportCommentId}.` : " Отчёт исполнителя — последний комментарий агента в задаче.") +
+      (input.workspaceDirectory ? ` Рабочее место исполнителя: ${input.workspaceDirectory}.` : ""),
+    "Код читает последнюю строку твоего комментария: `Вердикт: принято`, `Вердикт: вернуть` или `Вердикт: приёмка владельца — почему`.",
+  ].join("\n");
+}
+
+export interface HandoffPromptInput {
+  chain: string;
+  skill: string;
+  planFile: string | null;
+  projects: readonly string[];
+  limits: string;
+  board: readonly string[];
+  reports: readonly { key: string; outcome: string; body: string }[];
+  queue: readonly string[];
+  journal: readonly string[];
+  // Todo below todoMin (§19b): how many are there and how many are wanted.
+  refill?: { todo: number; min: number } | null;
+}
+
+export function handoffInstructions(input: HandoffPromptInput): string {
+  const section = (title: string, items: readonly string[]) =>
+    `${title}:\n${items.length > 0 ? items.map((item) => `- ${item}`).join("\n") : "- (пусто)"}`;
+  return [
+    `Ты передающий эстафеты «${input.chain}». Работай по навыку \`${input.skill}\`.`,
+    `Общий план: ${input.planFile ?? "(не задан)"}. Проекты: ${input.projects.join(", ")}. ${input.limits}`,
+    section("Доска (ключ · статус · приоритет · метки · заголовок)", input.board),
+    section("Очередь, как её посчитал код", input.queue),
+    input.reports.length > 0
+      ? `Отчёты закончивших исполнителей:\n${input.reports.map((r) => `### ${r.key} (${r.outcome})\n${r.body}`).join("\n\n")}`
+      : "Отчётов закончивших исполнителей нет.",
+    section("Последние записи журнала", input.journal),
+    ...(input.refill
+      ? [`Пополнение: в Todo ${input.refill.todo} из ${input.refill.min} (todoMin). Перенеси из Backlog самые важные по плану и приоритетам, задачи с меткой later не трогай.`]
+      : []),
+    "Код читает из ответа строки `Из бэклога: <KEY> — почему` (по одной на задачу, которую ты перенёс в Todo) и последнюю строку: `Первой: <KEY> — почему` или `Первой: нет`.",
+  ].join("\n\n");
+}
+
+export const REPORT_REQUEST =
+  "Эстафета: ход закончился, а статус задачи не изменился. Оставь отчёт комментарием (последняя строка «Предлагаю следующим: …») и поставь статус по навыку исполнителя.";
+
+export const VERDICT_REQUEST =
+  "Эстафета: ход закончился без вердикта. Напиши комментарий в задачу, последней строкой — «Вердикт: принято», «Вердикт: вернуть» или «Вердикт: приёмка владельца — почему».";

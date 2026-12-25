@@ -13,6 +13,31 @@ Paseo plugin tracks that branch.
   `--quota-source`, Manage → Presets).
 - Permission modes for custom providers come from the provider's own mode list.
 
+## Relay (PLG-2, branch `feat/relay`)
+
+The relay (design: `design/README.md`) lives in its own files: `server/relay/*`, tests in
+`test/relay-*.test.ts`. It is off unless `$PASEO_HOME/plugin-data/tasks/relay.json` exists.
+Its tables (`relay_runs`, `relay_chain_state`, `relay_once`, `relay_resume`, and the event feed
+`relay_events`) are created with `CREATE TABLE IF NOT EXISTS` by `server/relay/state.ts`, outside
+`MIGRATIONS` and `FORK_COLUMNS`; a column added later to an own table gets its own `ALTER TABLE`
+there. Every relay launch takes its preset from `server/relay/choose.ts` (`choosePreset`), the
+one place to change when presets become per role with provider by quota (design §19a).
+It watches task changes by wrapping methods of the `domain` object at start-up
+(`watchDomain`), so `server/domain.ts` is not edited.
+
+**Merge points in upstream files** (keep them when merging upstream):
+
+- `index.server.ts`: `import { startRelay } from "./server/relay";`, the `startRelay(...)` call
+  right before the bridge starts, and `relay.stop();` in the cleanup. Each line is marked
+  `// fork: relay (FORK.md)`.
+
+- `server/domain.ts` `delegate`: one workspace per task card. Before `paseo.workspaces.create`
+  it takes the task's live workspace (`liveTaskWorkspace` from `server/fork/workspace.ts`:
+  the newest non-archived workspace of the task's threads) and starts the agent there; only
+  without one it creates a workspace as upstream does. Marked `// fork: one workspace per card
+  (FORK.md)` on the import and the call. Upstream PR candidate. The relay starts every agent
+  through `delegate`, so it has no copy of the agent-creation code.
+
 ## Schema rule
 
 Never add fork columns to `MIGRATIONS` in `server/schema.ts`: its versions are positions in

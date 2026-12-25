@@ -1,0 +1,195 @@
+// Relay entry point (design/README.md §19, §21). Connected from index.server.ts
+// with one import, one start call and one stop call; nothing else upstream changes.
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import type { TasksApiStore, TasksDomain } from "../domain";
+import { act, gitHeadOf } from "./act";
+import { readRelayConfig } from "./config";
+import { decide } from "./decide";
+import { adoptOrphanRuns, buildSnapshot, chainProjects, confirmRunAgents, loadLiveAgents } from "./snapshot";
+import { createRelayState, type RelayState, type TurnOutcome } from "./state";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+
+export interface RelayDeps {
+  store: TasksApiStore;
+  domain: TasksDomain;
+  getPaseo: () => PaseoApi | null;
+  ensurePaseo?: () => Promise<void>;
+  intervalMs?: number;
+  debounceMs?: number;
+  now?: () => number;
+  runCommand?: (command: string, args: string[]) => Promise<void>;
+  log?: (message: string) => void;
+}
+
+export interface RelayHandle {
+  state: RelayState;
+  // Debounced: a burst of edits becomes one reconcile.
+  schedule(delayMs?: number): void;
+  // Runs one reconcile now (after any running one) and resolves when it is done.
+  reconcileNow(): Promise<void>;
+  stop(): void;
+}
+
+// Task changes from the UI, CLI and MCP all go through these domain methods.
+export const WATCHED_DOMAIN_METHODS = [
+  "updateTask",
+  "boardMove",
+  "createTask",
+  "createComment",
+  "moveTaskToProject",
+  "answerWaiting",
+  "deleteTask",
+  "delegate",
+  "taskThreadsAttach",
+  "taskThreadsDetach",
+] as const;
+
+// Calls the original, returns its result (or throws its error) unchanged, and only queues a reconcile.
+export function watchDomain(domain: TasksDomain, onChange: () => void): () => void {
+  const target = domain as unknown as Record<string, unknown>;
+  const originals = new Map<string, unknown>();
+  for (const name of WATCHED_DOMAIN_METHODS) {
+    const original = target[name];
+    if (typeof original !== "function") continue;
+    originals.set(name, original);
+    target[name] = function watched(this: unknown, ...args: unknown[]) {
+      let result: unknown;
+      try {
+        result = (original as (...a: unknown[]) => unknown).apply(this ?? domain, args);
+      } catch (error) {
+        onChange();
+        throw error;
+      }
+      if (result && typeof (result as Promise<unknown>).then === "function") {
+        (result as Promise<unknown>).then(onChange, onChange);
+      } else {
+        onChange();
+      }
+      return result;
+    };
+  }
+  return () => {
+    for (const [name, original] of originals) target[name] = original;
+  };
+}
+
+function lastAssistantText(timeline: readonly unknown[]): string | null {
+  for (let i = timeline.length - 1; i >= 0; i -= 1) {
+    const item = timeline[i] as { type?: string; text?: string };
+    if (item?.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) return item.text.trim();
+  }
+  return null;
+}
+
+export function startRelay(server: Pick<PluginServerContext, "on">, deps: RelayDeps): RelayHandle {
+  const state = createRelayState(deps.store.db);
+  const now = deps.now ?? Date.now;
+  const log = deps.log ?? ((message: string) => console.info(`Tasks relay: ${message}`));
+  const debounceMs = deps.debounceMs ?? 3_000;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let running: Promise<void> = Promise.resolve();
+  let lastConfigError: string | null = null;
+  let followUps = 0;
+
+  const reconcile = async (): Promise<boolean> => {
+    if (stopped) return false;
+    const loaded = readRelayConfig(deps.store.dataDir);
+    if (loaded.status === "missing") return false;
+    if (loaded.status === "invalid") {
+      if (loaded.error !== lastConfigError) console.error(`Tasks relay: relay.json ignored, relay paused — ${loaded.error}`);
+      lastConfigError = loaded.error;
+      return false;
+    }
+    lastConfigError = null;
+    const config = loaded.config;
+    let paseo = deps.getPaseo();
+    if (!paseo && deps.ensurePaseo) {
+      await deps.ensurePaseo().catch(() => {});
+      paseo = deps.getPaseo();
+    }
+    if (!paseo) return false;
+    adoptOrphanRuns(deps.store, state);
+    const live = await loadLiveAgents(paseo);
+    await confirmRunAgents(paseo, live, state.listOpenRuns().map((r) => r.agentId).filter((id): id is string => Boolean(id)));
+    let changed = false;
+    for (const chain of config.chains) {
+      if (!chain.enabled) continue;
+      const at = now();
+      for (const project of chainProjects(deps.store, chain)) {
+        if (project.autoStartPresetId && state.once(`autostart-warning:${chain.id}:${project.id}:${project.autoStartPresetId}`)) {
+          log(`[${chain.id}] у проекта ${project.prefix} включён автозапуск по Todo — в проектах цепочки его нужно выключить (его запуски считаются работающими).`);
+        }
+      }
+      const snapshot = await buildSnapshot({ store: deps.store, state, config, chain, live, now: at, gitHead: (id) => gitHeadOf(paseo!, id) });
+      const actions = decide(snapshot);
+      await act(actions, { store: deps.store, domain: deps.domain, paseo, state, config, chain, snapshot, now: at, runCommand: deps.runCommand, log: (m) => log(`[${chain.id}] ${m}`) });
+      if (chain.mode === "live" && actions.some((a) => a.kind !== "journal" && a.kind !== "notify" && a.kind !== "send" && a.kind !== "comment")) changed = true;
+    }
+    return changed;
+  };
+
+  const runOnce = (): Promise<void> => {
+    running = running
+      .then(reconcile)
+      .then((changed) => {
+        // Facts changed (a run closed, a launch, a status): look again soon, a bounded number of times.
+        if (changed && followUps < 5) {
+          followUps += 1;
+          schedule();
+        } else if (!changed) {
+          followUps = 0;
+        }
+      })
+      .catch((error) => console.error("Tasks relay: reconcile failed:", error));
+    return running;
+  };
+
+  function schedule(delayMs = debounceMs) {
+    if (stopped) return;
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      void runOnce();
+    }, delayMs);
+  }
+
+  const unwatch = watchDomain(deps.domain, () => schedule());
+  const unsubscribe = [
+    server.on("agent.turn_ended", ({ agent, outcome, timeline }) => {
+      const error = outcome.kind === "failed" ? outcome.error.message : null;
+      state.recordTurnEnded(agent.id, outcome.kind as TurnOutcome, error, lastAssistantText(timeline ?? []));
+      schedule();
+    }),
+    server.on("agent.turn_started", () => schedule()),
+    server.on("agent.permission_requested", () => schedule()),
+    server.on("agent.permission_resolved", () => schedule()),
+    server.on("agent.closed", () => schedule()),
+    server.on("agent.archived", () => schedule()),
+    server.on("agent.created", () => schedule()),
+  ];
+  const interval = setInterval(() => schedule(0), deps.intervalMs ?? 15 * 60_000);
+  schedule(5_000);
+
+  return {
+    state,
+    schedule,
+    reconcileNow: () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      return runOnce();
+    },
+    stop() {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      clearInterval(interval);
+      unwatch();
+      for (const off of unsubscribe) {
+        if (typeof off === "function") off();
+      }
+    },
+  };
+}
