@@ -46,6 +46,8 @@ const chainSchema = z.object({
   workHours: workHoursSchema.nullable().default(null),
   reportGraceMinutes: z.number().min(0).default(2),
   handoffTimeoutMinutes: z.number().min(1).default(15),
+  // Refill alone wakes the handoff at most this often while Todo is not empty (PLG-30).
+  refillEveryMinutes: z.number().min(0).default(30),
   askLeadHoldMinutes: z.number().min(1).default(30),
   archiveHandoffAgents: z.boolean().default(true),
 });
@@ -101,6 +103,8 @@ const boardSchema = z.object({
   workHours: workHoursSchema.nullable().default(null),
   reportGraceMinutes: z.number().min(0).default(2),
   handoffTimeoutMinutes: z.number().min(1).default(15),
+  // Refill alone wakes the handoff at most this often while Todo is not empty (PLG-30).
+  refillEveryMinutes: z.number().min(0).default(30),
   askLeadHoldMinutes: z.number().min(1).default(30),
   archiveHandoffAgents: z.boolean().default(true),
   skills: z.record(z.string(), z.string()).optional(),
@@ -180,6 +184,7 @@ function boardToRelay(board: z.infer<typeof boardSchema>): unknown {
       workHours: board.workHours,
       reportGraceMinutes: board.reportGraceMinutes,
       handoffTimeoutMinutes: board.handoffTimeoutMinutes,
+      refillEveryMinutes: board.refillEveryMinutes,
       askLeadHoldMinutes: board.askLeadHoldMinutes,
       archiveHandoffAgents: board.archiveHandoffAgents,
     }],

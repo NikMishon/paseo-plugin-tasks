@@ -13,7 +13,7 @@ import { labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./
 import type { Action, ChainSnapshot } from "./model";
 import { executorInstructions, handoffInstructions, reviewerInstructions } from "./prompts";
 import { RELAY_ACTOR, type EventType, type RelayRun, type RelayState } from "./state";
-import { buildQueue } from "./decide";
+import { buildQueue, executorDayLimit } from "./decide";
 import { dayKey } from "./time";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -450,6 +450,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         refill: action.refill ?? null,
         ownerReplies: replies,
         inbox: (action.inbox ?? []).map((id) => snapshot.tasks.find((t) => t.id === id)).filter((t): t is NonNullable<typeof t> => Boolean(t)).map((t) => `${t.key} · ${t.title}`),
+        // A choice the queue will not start today is not «waiting» (PLG-30).
+        pendingFirst: snapshot.tasks.find((t) => t.id === snapshot.state.firstTaskId && t.status === "todo" && executorDayLimit(snapshot, t.id) === null)?.key ?? null,
       });
       let started: { threadId: string; workspaceId: string | null };
       const homeStatus = store.tasks.getTask(home.id)?.status;

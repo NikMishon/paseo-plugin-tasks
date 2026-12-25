@@ -61,6 +61,9 @@ export function decide(s: ChainSnapshot): Action[] {
   const label = (key: LabelKey) => labelName(config, key);
   const has = (task: TaskView, key: LabelKey) => task.labels.includes(label(key));
   const blockedInTodo = (task: TaskView) => isBlocked(task, has);
+  // A Todo task an executor may take: counted for todoMin, fit to be named first.
+  const isReadyTodo = (task: TaskView) =>
+    task.status === "todo" && !has(task, "question") && !has(task, "owner") && !has(task, "epic") && !blockedInTodo(task);
   const journal = (text: string, onceKey?: string, event?: EventType, taskId?: string, actor?: string) =>
     actions.push({ kind: "journal", text, onceKey, event, taskId, actor });
 
@@ -341,9 +344,13 @@ export function decide(s: ChainSnapshot): Action[] {
               ? `статус ${STATUS_LABELS[task.status]}, а нужен Todo`
               : has(task, "question")
                 ? "у задачи метка question"
-                : busy.has(task.id)
+                : !isReadyTodo(task)
+                  ? "задача не готова к работе (owner, epic, waiting или rethink)"
+                  : busy.has(task.id)
                   ? "на задаче уже работает агент"
-                  : null;
+                  : executorDayLimit(s, task.id)
+                    ? `сегодня её не запустить: ${executorDayLimit(s, task.id)}`
+                    : null;
         if (problem) {
           journal(`Передающий выбрал ${choice.key}, выбор не подходит: ${problem}. Очередь идёт по коду.`, undefined, "choice", task?.id, run.agentId ?? undefined);
           actions.push({ kind: "chainState", patch: { firstTaskId: null } });
@@ -402,7 +409,7 @@ export function decide(s: ChainSnapshot): Action[] {
 
   // ── Refill from Backlog (§19b) ───────────────────────────────────────
   const inChain = (task: TaskView) => chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase());
-  const readyTodo = tasks.filter((t) => inChain(t) && t.status === "todo" && !has(t, "question") && !has(t, "owner") && !has(t, "epic") && !blockedInTodo(t)).length;
+  const readyTodo = tasks.filter((t) => inChain(t) && isReadyTodo(t)).length;
   const backlog = tasks.filter((t) => inChain(t) && t.status === "backlog" && !has(t, "later"));
   const refillWanted = chain.todoMin > 0 && readyTodo < chain.todoMin && backlog.length > 0;
   const refillFingerprint = `${chain.todoMin}|${readyTodo}|${backlog.map((t) => t.id).sort().join(",")}`;
@@ -424,7 +431,13 @@ export function decide(s: ChainSnapshot): Action[] {
       if (seenKeys.has(pick.key)) continue;
       seenKeys.add(pick.key);
       const picked = byKey.get(pick.key);
-      journal(`Из бэклога: ${pick.key}${pick.why ? ` — ${pick.why}` : ""}.`, `backlog:${run.id}:${pick.key}`, "backlog", picked?.id, run.agentId ?? undefined);
+      // Only a task that really left Backlog goes to the feed, once per task (PLG-30): a handoff
+      // that named it without moving it, or a later one that names it again, writes nothing new.
+      if (picked && picked.status === "backlog") {
+        journal(`Передающий назвал ${pick.key} «из бэклога», но задача осталась в Backlog.`, `backlog-unmoved:${run.id}:${pick.key}`, "note", picked.id, run.agentId ?? undefined);
+        continue;
+      }
+      journal(`Из бэклога: ${pick.key}${pick.why ? ` — ${pick.why}` : ""}.`, `backlog:${picked?.id ?? pick.key}`, "backlog", picked?.id, run.agentId ?? undefined);
     }
   }
 
@@ -509,7 +522,42 @@ export function decide(s: ChainSnapshot): Action[] {
   // Owner replies (§10.3): a new owner comment on a task that waits on the owner, or in the home task.
   const replies = ownerReplies(s, has);
   if (s.state.ownerSeen === null) actions.push({ kind: "chainState", patch: { ownerSeen: new Date(now).toISOString() } });
-  const handoffNeeded = s.unhandedReports.length > 0 || planChanged || refillNeeded || handoffRetryOf !== null || inbox.length > 0 || replies.length > 0;
+  // Every handoff counts against launchesPerDay and the provider's quota (PLG-30): reports and
+  // refill wake it only when its answer can change what runs next.
+  // The last choice still waits in Todo (a slot or the shared folder is taken): a new handoff
+  // would name it again. Reports wait for the next handoff unless one suggests another ready task.
+  // A choice the queue will not start today (runsPerTaskPerDay, two failures) waits for nothing:
+  // it holds back neither reports nor refill.
+  const launchable = (task: TaskView) => inChain(task) && isReadyTodo(task) && !busy.has(task.id) && executorDayLimit(s, task.id) === null;
+  const pendingFirst = (() => {
+    const first = s.state.firstTaskId ? byId.get(s.state.firstTaskId) : undefined;
+    return first && launchable(first) && !touched.has(first.id) ? first : null;
+  })();
+  const suggestsOther = (report: RelayRun) => {
+    const key = report.suggestion?.trim().split(/\s+/)[0]?.toUpperCase();
+    const suggested = key ? byKey.get(key) : undefined;
+    return Boolean(suggested && suggested.id !== pendingFirst?.id && launchable(suggested));
+  };
+  const reportsNeed = s.unhandedReports.length > 0 && (!pendingFirst || s.unhandedReports.some(suggestsOther));
+  if (s.unhandedReports.length > 0 && !reportsNeed) {
+    const keys = s.unhandedReports.map((r) => byId.get(r.taskId)?.key ?? r.taskId);
+    journal(
+      `Передающий не нужен: его выбор ${pendingFirst!.key} ещё ждёт запуска. Отчёты ${keys.join(", ")} прочитает следующий.`,
+      `handoff-held:${pendingFirst!.id}:${s.unhandedReports.map((r) => r.id).join(",")}`,
+      "note",
+      pendingFirst!.id,
+    );
+  }
+  // Refill alone: an executor at work brings the handoff with its report (refill goes along),
+  // a waiting choice means the queue has work; otherwise not more often than refillEveryMinutes.
+  // An empty Todo is refilled at once.
+  const executorAtWork = s.openRuns.some((r) => r.role === "executor");
+  const lastHandoffAt = [...(s.taskRuns.get(home.id) ?? []), ...s.openRuns]
+    .filter((r) => r.role === "handoff")
+    .reduce((latest, r) => Math.max(latest, Date.parse(r.startedAt)), 0);
+  const refillAlone =
+    refillNeeded && (readyTodo === 0 || (!pendingFirst && !executorAtWork && now - lastHandoffAt >= chain.refillEveryMinutes * MINUTE));
+  const handoffNeeded = reportsNeed || planChanged || refillAlone || handoffRetryOf !== null || inbox.length > 0 || replies.length > 0;
   const blocked = new Set<"paused" | "hours" | "launches" | "maxAgents">();
   let launched = 0;
   if (handoffNeeded && !handoffOpen) {
@@ -718,6 +766,22 @@ function untriagedInbox(s: ChainSnapshot): TaskView[] {
   return s.tasks.filter((t) => t.prefix.toUpperCase() === inbox && t.status === "todo" && t.id !== s.home?.id && !s.inboxTriaged.has(t.id));
 }
 
+/**
+ * Why the queue will not start an executor on this task today, or null: runsPerTaskPerDay is used
+ * up, or two executor runs failed today (twoFailures, again tomorrow). One rule for the queue, the
+ * handoff's choice and the waiting choice (PLG-30).
+ */
+export function executorDayLimit(s: ChainSnapshot, taskId: string): string | null {
+  const tz = s.chain.workHours?.timezone ?? "UTC";
+  const today = dayKey(s.now, tz);
+  const runs = s.runsToday.filter((r) => r.taskId === taskId && r.role === "executor");
+  const limit = s.chain.limits.runsPerTaskPerDay;
+  const started = runs.filter((r) => dayKey(r.startedAt, tz) === today).length;
+  if (started >= limit) return `запусков исполнителя сегодня ${started} из ${limit}`;
+  if (runs.filter((r) => r.outcome === "failed").length >= 2) return "два запуска исполнителя сегодня не удались";
+  return null;
+}
+
 export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<string>; awaitingOwner?: ReadonlySet<string> } = {}): QueueItem[] {
   const unsorted = new Set(untriagedInbox(s).map((t) => t.id));
   const { chain, config } = s;
@@ -747,9 +811,7 @@ export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<st
       continue;
     }
     if (task.status !== "todo" || has(task, "question") || has(task, "owner") || isBlocked(task, has)) continue;
-    if (runsToday(task.id, "executor") >= chain.limits.runsPerTaskPerDay) continue;
-    // Two failed executor runs today (twoFailures): again tomorrow.
-    if (s.runsToday.filter((r) => r.taskId === task.id && r.role === "executor" && r.outcome === "failed").length >= 2) continue;
+    if (executorDayLimit(s, task.id)) continue;
     const resume = resumes.get(task.id) ?? null;
     const group = has(task, "urgent") ? 1 : resume ? 3 : 4;
     items.push({ task, kind: "executor", group, resume });

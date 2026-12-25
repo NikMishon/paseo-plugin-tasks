@@ -207,6 +207,8 @@ export interface HandoffPromptInput {
   inbox?: readonly string[];
   // New owner comments on tasks that wait on the owner and in the home task (§10.3).
   ownerReplies?: readonly { key: string; status: string; body: string }[];
+  // The last «Первой» that still waits in Todo for a free slot (PLG-30).
+  pendingFirst?: string | null;
 }
 
 export function handoffInstructions(input: HandoffPromptInput): string {
@@ -217,6 +219,9 @@ export function handoffInstructions(input: HandoffPromptInput): string {
     `Общий план: ${input.planFile ?? "(не задан)"}. Проекты: ${input.projects.join(", ")}. ${input.limits}`,
     section("Доска (ключ · статус · приоритет · метки · заголовок)", input.board),
     section("Очередь, как её посчитал код", input.queue),
+    ...(input.pendingFirst
+      ? [`Прошлый выбор ${input.pendingFirst} ещё ждёт запуска (место занято). Меняй его, только если есть причина важнее.`]
+      : []),
     input.reports.length > 0
       ? `Отчёты закончивших исполнителей:\n${input.reports.map((r) => `### ${r.key} (${r.outcome})\n${r.body}`).join("\n\n")}`
       : "Отчётов закончивших исполнителей нет.",
@@ -230,7 +235,7 @@ export function handoffInstructions(input: HandoffPromptInput): string {
     ...(input.inbox && input.inbox.length > 0
       ? [`${section("Входящие: разбери каждую — перенеси в подходящий проект доски (`paseo-tasks move KEY --project P`, ключ сменится), а если подходящего нет, оставь во входящих: её выполнит исполнитель в рабочем месте входящих", input.inbox)}`]
       : []),
-    "Код читает из ответа строки `Из бэклога: <KEY> — почему` (по одной на задачу, которую ты перенёс в Todo) и последнюю строку: `Первой: <KEY> — почему` или `Первой: нет`.",
+    "Код читает из ответа строки `Из бэклога: <KEY> — почему` (по одной на задачу, которую ты действительно перенёс в Todo; задачу, оставшуюся в Backlog, так не называй) и последнюю строку: `Первой: <KEY> — почему` или `Первой: нет`. Первой можно назвать только задачу исполнителя из очереди (не проверку): она в Todo, без question, на ней никто не работает. Задачу In Progress не называй — она уже запущена.",
   ].join("\n\n");
 }
 
