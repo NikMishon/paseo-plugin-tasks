@@ -74,6 +74,8 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
       return `${key(action.taskId)}: на приёмку владельцу (${action.reason})`;
     case "archiveAgent":
       return `архивировать агента ${action.agentId}`;
+    case "archiveCard":
+      return `${key(action.taskId)}: в архив рабочее место ${action.workspaceIds.join(", ")}`;
     case "closeRun":
       return `закрыть запуск ${action.runId} (${action.outcome})`;
     case "chainState":
@@ -111,6 +113,8 @@ function eventOf(action: Action, state: RelayState): { type: EventType; taskId: 
       return { type: "send", taskId: action.nudgeTaskId ?? (action.nudgeRunId ? state.getRun(action.nudgeRunId)?.taskId ?? null : null) };
     case "archiveAgent":
       return { type: "archive", taskId: state.getRun(action.runId)?.taskId ?? null };
+    case "archiveCard":
+      return { type: "archive", taskId: action.taskId };
     case "launchExecutor":
     case "launchReviewer":
       return { type: "launch", taskId: action.taskId };
@@ -380,6 +384,8 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
       );
       return;
     }
+    case "archiveCard":
+      return archiveCard(action, ctx, journal);
     case "archiveAgent": {
       await paseo.agents.ref(action.agentId).archive();
       if (!action.archiveOwnWorkspace || !action.workspaceId) return;
@@ -403,6 +409,40 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
 function whyText(why: string | undefined, used: Preset, asked: Preset): string {
   const parts = [why, used.id !== asked.id ? `вместо «${asked.name}» по квоте` : null].filter(Boolean);
   return parts.length > 0 ? ` — ${parts.join("; ")}` : "";
+}
+
+const WORKING_STATUSES = new Set(["running", "initializing"]);
+
+// A finished card: archive its idle agents and its local workspace. Someone still at
+// work there → try again on a later pass. A worktree waits for the branch check (stage 3).
+async function archiveCard(action: Extract<Action, { kind: "archiveCard" }>, ctx: ActContext, journal: Journal): Promise<boolean> {
+  const { paseo, state, snapshot } = ctx;
+  let archived = false;
+  for (const workspaceId of action.workspaceIds) {
+    const doneKey = `card-archived:${workspaceId}`;
+    if (state.seen(doneKey)) continue;
+    const ws = await describeWorkspace(paseo, workspaceId);
+    if (!ws || ws.archived) {
+      state.once(doneKey);
+      continue;
+    }
+    const inside = [...snapshot.live.values()].filter((a) => a.workspaceId === workspaceId);
+    if (inside.some((a) => WORKING_STATUSES.has(a.status) || a.pendingPermissionIds.length > 0)) continue;
+    if (!ws.kind || !LOCAL_WORKSPACE_KINDS.has(ws.kind)) {
+      journal(`Рабочее место ${workspaceId} (${ws.kind ?? "?"}) не архивировано: worktree архивируется после проверки ветки (этап 3).`, `ws-skip:${workspaceId}`, { type: "archive", taskId: action.taskId });
+      state.once(doneKey);
+      continue;
+    }
+    for (const agent of inside) await paseo.agents.ref(agent.id).archive().catch(() => undefined);
+    const result = await paseo.workspaces.archive(workspaceId);
+    if (result.error) {
+      journal(`Рабочее место ${workspaceId} не архивировано: ${result.error}`, `ws-error:${workspaceId}`, { type: "archive", taskId: action.taskId });
+      continue;
+    }
+    state.once(doneKey);
+    archived = true;
+  }
+  return archived;
 }
 
 function startedPreset(store: TasksApiStore, taskId: string, threadId: string): Preset | undefined {

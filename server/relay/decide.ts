@@ -323,12 +323,12 @@ export function decide(s: ChainSnapshot): Action[] {
         }
       }
       close(run, "choice", { suggestion: choice.key ?? "нет", reportCommentId: lastOwn?.id ?? null });
-      if (chain.archiveHandoffAgents) archive(run, false);
+      if (chain.archiveHandoffAgents) archive(run, true);
       return;
     }
     const fail = (why: string) => {
       close(run, "failed", { detail: why });
-      if (agent) archive(run, false);
+      if (agent) archive(run, true);
       // The retry is launched below with the same limits as a first handoff.
       if (run.attempt < 2) {
         handoffRetryOf = run;
@@ -348,7 +348,7 @@ export function decide(s: ChainSnapshot): Action[] {
       handoffDone(run, lastOwn);
       close(run, "none");
       journal("Передающий закончил без строки «Первой:». Очередь идёт по коду.");
-      if (chain.archiveHandoffAgents) archive(run, false);
+      if (chain.archiveHandoffAgents) archive(run, true);
       return;
     }
     handoffOpen = true;
@@ -421,6 +421,16 @@ export function decide(s: ChainSnapshot): Action[] {
       setStatus(task, { status: "done", remove: ["rework"] });
       journal(`${task.key}: владелец снял approve — принято.`);
     }
+  }
+
+  // ── Archive a finished card's workspace (owner: archive what is no longer needed) ──
+  // Only cards the relay worked on; old leftovers are the one-time clean-up of §17.
+  for (const task of tasks) {
+    if (task.status !== "done" && task.status !== "canceled") continue;
+    if ((s.taskRuns.get(task.id) ?? []).length === 0 || s.openRuns.some((r) => r.taskId === task.id)) continue;
+    const workspaceIds = [...new Set(task.threads.map((t) => t.workspaceId).filter((id): id is string => Boolean(id)))];
+    if (workspaceIds.length === 0) continue;
+    actions.push({ kind: "archiveCard", taskId: task.id, workspaceIds, agentIds: task.threads.map((t) => t.threadId) });
   }
 
   // The home task is a service task in Backlog (§10, §10.1): upstream does not nudge

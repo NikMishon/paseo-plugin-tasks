@@ -19,6 +19,7 @@ function fakePaseo(root: string) {
   const sent: [string, string][] = [];
   const archivedAgents: string[] = [];
   const archivedWorkspaces: string[] = [];
+  const timelines = new Map<string, string>();
   let n = 0;
   const handle = (id: string) => ({
     id,
@@ -54,6 +55,9 @@ function fakePaseo(root: string) {
     agents: {
       list: async () => ({ entries: [...agents.values()].map((agent) => ({ agent })) }),
       ref: (id: string) => ({
+        timeline: {
+          refetch: async () => ({ entries: timelines.has(id) ? [{ item: { type: "assistant_message", text: timelines.get(id) } }] : [] }),
+        },
         send: async (text: string) => void sent.push([id, text]),
         archive: async () => {
           const agent = agents.get(id);
@@ -65,7 +69,7 @@ function fakePaseo(root: string) {
     },
     providers: {},
   };
-  return { paseo, agents, workspaces, created, sent, archivedAgents, archivedWorkspaces };
+  return { paseo, agents, workspaces, created, sent, archivedAgents, archivedWorkspaces, timelines };
 }
 
 function fakeServer(getPaseo: () => unknown) {
@@ -232,8 +236,13 @@ describe("relay flow", () => {
     await relay!.reconcileNow();
     expect(store.tasks.getTask(work.id)?.status).toBe("done");
     expect(fake.archivedAgents).toEqual(expect.arrayContaining([reviewer!.agentId, handoff!.agentId]));
-    // 54 + one workspace per card: agents are archived, the cards' workspaces stay.
-    expect(fake.archivedWorkspaces).toEqual([]);
+    // 54: the handoff's service workspace goes right away; the card's workspace goes once
+    // the card is Done and nobody works in it (owner: archive what is no longer needed).
+    expect(fake.archivedWorkspaces).toContain(handoff!.workspaceId);
+    await relay!.reconcileNow();
+    expect(fake.archivedWorkspaces).toContain(executor.workspaceId);
+    expect(fake.archivedAgents).toContain(executor.agentId);
+    expect(relay!.state.listEvents({ type: "archive" }).some((e) => e.taskKey === "PLG-2" && e.text.includes("в архив рабочее место"))).toBe(true);
 
     await relay!.reconcileNow();
     await relay!.reconcileNow();
@@ -390,6 +399,23 @@ describe("relay flow", () => {
     fake.workspaces.delete(first.workspaceId!);
     const third = await domain.delegate({ taskId: work.id, presetId: dev.id }, fake.paseo as never);
     expect(third.workspaceId).not.toBe(first.workspaceId);
+  });
+
+  it("the turn-end event has no final text: it is read from the agent timeline (seen live)", async () => {
+    const { make } = board();
+    const pick = make("Important");
+    store.tasks.updateTask(pick.id, { status: "backlog" });
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const handoff = fake.created[0]!;
+    domain.updateTask({ taskId: pick.id, status: "todo", authorName: `agent (${handoff.agentId})` });
+    fake.timelines.set(handoff.agentId, "Из бэклога: PLG-2 — первая в плане\nПервой: PLG-2 — первая");
+    await turnEnds(handoff.agentId, null);
+    await relay!.reconcileNow();
+    const closed = relay!.state.listRunsForTask(store.tasks.listTasks({ projectId: pick.projectId }).find((t) => t.title === "Home")!.id)[0]!;
+    expect(closed).toMatchObject({ outcome: "choice", suggestion: "PLG-2" });
+    expect(relay!.state.listEvents({ type: "backlog" })).toHaveLength(1);
   });
 
   it("dry-run: nothing starts, the journal says what would happen once a day", async () => {

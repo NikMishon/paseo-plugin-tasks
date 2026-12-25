@@ -327,6 +327,11 @@ export function createRelayState(db: PluginDatabase) {
     ).run(outcome, at, error, message, agentId);
   }
 
+  // The turn-end event came without the final text: filled in from the agent timeline.
+  function setLastMessage(agentId: string, text: string): void {
+    db.prepare("UPDATE relay_runs SET last_message = ? WHERE agent_id = ? AND ended_at IS NULL").run(text, agentId);
+  }
+
   function setNudgeTurns(runId: string, turns: number): void {
     db.prepare("UPDATE relay_runs SET nudge_turns = ? WHERE id = ?").run(turns, runId);
   }
@@ -443,6 +448,7 @@ export function createRelayState(db: PluginDatabase) {
     setRunAgent,
     recordTurnEnded,
     setNudgeTurns,
+    setLastMessage,
     getChainState,
     updateChainState,
     once,
