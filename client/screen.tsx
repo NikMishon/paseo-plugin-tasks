@@ -72,6 +72,8 @@ import {
 import { MenuButton, MenuProvider, type MenuItem } from "./menu";
 import { ManageModal, NewTaskModal } from "./modals";
 import { RelayControl } from "./relay-control"; // fork: relay (FORK.md)
+import { EpicLine, EpicMark, SubtasksToggle, useEpicBoard } from "./epic-board"; // fork: epic board (FORK.md)
+import { pinEpics } from "./epic-logic"; // fork: epic board (FORK.md)
 
 const SORT_LABELS: Readonly<Record<TaskSort, string>> = {
   manual: "Manual",
@@ -192,12 +194,23 @@ function TasksBoardAndListShell({
     }
   }, [linkedPaseoProjectId, projects, selectedProjectId]);
 
+  // fork: epic board (FORK.md) — subtasks on the board unless hidden
+  const hideSubtasks =
+    settings.status === "ready" ? settings.values.hideSubtasksOnBoard : false;
+  function setHideSubtasks(hidden: boolean) {
+    if (settings.status !== "ready") return;
+    void settings.save(
+      { ...settings.values, hideSubtasksOnBoard: hidden },
+      settings.revision,
+    );
+  }
   const tasksQuery = useQuery({
     enabled,
     queryKey: [
       "tasks",
       "list",
       needsYou,
+      hideSubtasks, // fork: epic board (FORK.md)
       selectedProjectId,
       activeOnly,
       priorityFilter,
@@ -217,7 +230,7 @@ function TasksBoardAndListShell({
               ...(selectedProjectId ? { projectId: selectedProjectId } : {}),
               ...(priorityFilter ? { priorities: [priorityFilter] } : {}),
               activeOnly,
-              parentTaskId: null,
+              ...(hideSubtasks ? { parentTaskId: null } : {}), // fork: epic board (FORK.md)
               ...(searchQuery.trim() ? { search: searchQuery.trim() } : {}),
               sort: sortBy,
               limit: 300,
@@ -287,14 +300,15 @@ function TasksBoardAndListShell({
     [showCompleted],
   );
 
+  const epics = useEpicBoard(tasks, labelById); // fork: epic board (FORK.md)
   const tasksByStatus = useMemo(() => {
     const map = new Map<TaskStatus, Task[]>();
     for (const s of TASK_STATUSES) map.set(s, []);
-    for (const t of tasks) {
+    for (const t of pinEpics(tasks, epics.isEpic)) { // fork: epic board (FORK.md)
       map.get(t.status)?.push(t);
     }
     return map;
-  }, [tasks]);
+  }, [tasks, epics]);
 
   // Needs you groups tasks by why they need the user, most urgent first.
   const listGroups = useMemo(() => {
@@ -1595,6 +1609,15 @@ function TasksBoardAndListShell({
                   </Text>
                 </MenuButton>
               )}
+
+              {needsYou ? null : ( // fork: epic board (FORK.md)
+                <SubtasksToggle
+                  hidden={hideSubtasks}
+                  onChange={setHideSubtasks}
+                  theme={theme}
+                  style={toolbarMenuStyle}
+                />
+              )}
             </View>
           </View>
         </View>
@@ -1935,6 +1958,7 @@ function TasksBoardAndListShell({
                                         >
                                           {task.key}
                                         </Text>
+                                        <EpicMark task={task} epics={epics} theme={theme} />{/* fork: epic board (FORK.md) */}
                                         <PriorityIcon
                                           priority={task.priority}
                                           theme={theme}
@@ -2004,6 +2028,7 @@ function TasksBoardAndListShell({
                                       {task.title}
                                     </Text>
 
+                                    <EpicLine task={task} epics={epics} theme={theme} onOpenTask={setSelectedTaskKey} />{/* fork: epic board (FORK.md) */}
                                     <AgentLine task={task} theme={theme} />
                                     <PlaybookStageLine stage={stageByTask[task.id]} theme={theme} />
 
@@ -2234,6 +2259,7 @@ function TasksBoardAndListShell({
                                       >
                                         {task.title}
                                       </Text>
+                                      <EpicLine task={task} epics={epics} theme={theme} onOpenTask={setSelectedTaskKey} />{/* fork: epic board (FORK.md) */}
                                       <AgentLine task={task} theme={theme} />
                                       <PlaybookStageLine stage={stageByTask[task.id]} theme={theme} />
                                     </View>
