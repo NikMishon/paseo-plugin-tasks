@@ -436,11 +436,15 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
         refill: action.refill ?? null,
       });
       let started: { threadId: string; workspaceId: string | null };
+      const homeStatus = store.tasks.getTask(home.id)?.status;
       try {
         started = await domain.delegate({ taskId: home.id, presetId: preset.id, extraInstructions: extra }, paseo);
       } catch (error) {
         state.closeRun(run.id, "failed", { detail: `запуск не удался: ${(error as Error).message}` });
         throw error;
+      } finally {
+        // delegate moves Backlog to In Progress; the home task keeps its status (§10).
+        if (homeStatus && store.tasks.getTask(home.id)?.status !== homeStatus) store.tasks.updateTask(home.id, { status: homeStatus });
       }
       const used = startedPreset(store, home.id, started.threadId) ?? preset;
       state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });

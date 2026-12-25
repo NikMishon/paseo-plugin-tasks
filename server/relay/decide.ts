@@ -60,6 +60,7 @@ export function decide(s: ChainSnapshot): Action[] {
   const today = dayKey(now, tz);
   const label = (key: LabelKey) => labelName(config, key);
   const has = (task: TaskView, key: LabelKey) => task.labels.includes(label(key));
+  const blockedInTodo = (task: TaskView) => isBlocked(task, has);
   const journal = (text: string, onceKey?: string, event?: EventType, taskId?: string, actor?: string) =>
     actions.push({ kind: "journal", text, onceKey, event, taskId, actor });
 
@@ -155,8 +156,11 @@ export function decide(s: ChainSnapshot): Action[] {
         return close(run, "canceled", { detail: "задачу отменили" });
       case "on_hold":
         return close(run, has(task, "question") ? "question" : "waiting", report());
-      case "backlog":
       case "todo":
+        // Waits for another task (§15): blocked tasks stay in Todo; stage 1 marks them with `waiting`.
+        if (blockedInTodo(task)) return close(run, "waiting", report());
+        return close(run, "canceled", { detail: `задачу вернули в ${STATUS_LABELS[task.status]}` });
+      case "backlog":
         return close(run, "canceled", { detail: `задачу вернули в ${STATUS_LABELS[task.status]}` });
     }
     // In Progress.
@@ -360,7 +364,7 @@ export function decide(s: ChainSnapshot): Action[] {
 
   // ── Refill from Backlog (§19b) ───────────────────────────────────────
   const inChain = (task: TaskView) => chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase());
-  const readyTodo = tasks.filter((t) => inChain(t) && t.status === "todo" && !has(t, "question") && !has(t, "epic")).length;
+  const readyTodo = tasks.filter((t) => inChain(t) && t.status === "todo" && !has(t, "question") && !has(t, "epic") && !blockedInTodo(t)).length;
   const backlog = tasks.filter((t) => inChain(t) && t.status === "backlog" && !has(t, "later"));
   const refillWanted = chain.todoMin > 0 && readyTodo < chain.todoMin && backlog.length > 0;
   const refillFingerprint = `${chain.todoMin}|${readyTodo}|${backlog.map((t) => t.id).sort().join(",")}`;
@@ -412,10 +416,11 @@ export function decide(s: ChainSnapshot): Action[] {
     }
   }
 
-  // The home task stays On Hold: upstream does not nudge it or list it in Needs you.
-  if (!["on_hold", "done", "canceled"].includes(home.status)) {
-    setStatus(home, { status: "on_hold" });
-    journal(`Задача-дом ${home.key} возвращена в On Hold.`, `home-onhold:${chain.id}:${home.updatedAt}`);
+  // The home task is a service task in Backlog (§10, §10.1): upstream does not nudge
+  // it, list it in Needs you or autostart it; On Hold is only for waiting on people.
+  if (!["backlog", "done", "canceled"].includes(home.status)) {
+    setStatus(home, { status: "backlog" });
+    journal(`Задача-дом ${home.key} переведена в Backlog: она служебная.`, `home-backlog:${chain.id}:${home.updatedAt}`, "status", home.id);
   }
 
   // ── Who is at work ───────────────────────────────────────────────────
@@ -430,6 +435,10 @@ export function decide(s: ChainSnapshot): Action[] {
         counted.add(agent.id);
         chainWorking += 1;
         busy.add(task.id);
+        // A blocked task started by hand: not stopped, only noted (§13).
+        if (blockedInTodo(task) || (task.status === "in_progress" && has(task, "waiting"))) {
+          journal(`${task.key} запущена вручную, хотя ждёт другую задачу.`, `manual-blocked:${task.id}:${agent.id}`, "note", task.id);
+        }
       }
     }
   }
@@ -549,6 +558,12 @@ export function decide(s: ChainSnapshot): Action[] {
   return actions;
 }
 
+// Todo that waits for another task (§15) or must be rethought before it runs.
+// Stage 1 reads the `waiting` label; stage 2 adds open blocked-by rows.
+function isBlocked(task: TaskView, has: (task: TaskView, key: LabelKey) => boolean): boolean {
+  return task.status === "todo" && (has(task, "waiting") || has(task, "rethink"));
+}
+
 export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<string>; awaitingOwner?: ReadonlySet<string> } = {}): QueueItem[] {
   const { chain, config } = s;
   const tz = chain.workHours?.timezone ?? "UTC";
@@ -574,7 +589,7 @@ export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<st
       items.push({ task, kind: "reviewer", group: 2, resume: null });
       continue;
     }
-    if (task.status !== "todo" || has(task, "question")) continue;
+    if (task.status !== "todo" || has(task, "question") || isBlocked(task, has)) continue;
     if (runsToday(task.id, "executor") >= chain.limits.runsPerTaskPerDay) continue;
     const resume = resumes.get(task.id) ?? null;
     const group = has(task, "urgent") ? 1 : resume ? 3 : 4;

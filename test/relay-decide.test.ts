@@ -103,7 +103,7 @@ const agent = (id: string, status = "running", patch: Partial<LiveAgent> = {}): 
   ...patch,
 });
 
-const home = () => task("PLG-1", { status: "on_hold", title: "Home" });
+const home = () => task("PLG-1", { status: "backlog", title: "Home" });
 
 function snap(patch: Partial<ChainSnapshot> & { tasks?: TaskView[]; cfg?: RelayConfig } = {}): ChainSnapshot {
   const cfg = patch.cfg ?? config();
@@ -374,9 +374,13 @@ describe("relay: queue, limits and sleep", () => {
     expect(buildQueue(snap({ tasks: [task("PLG-5")], runsToday: today }))).toHaveLength(0);
   });
 
-  it("the home task goes back to On Hold", () => {
-    const actions = decide(snap({ tasks: [task("PLG-1", { status: "in_progress", title: "Home" })] }));
-    expect(of(actions, "setStatus")[0]).toMatchObject({ taskId: "t-PLG-1", status: "on_hold" });
+  it("68: the home task is a service task in Backlog, never On Hold", () => {
+    for (const status of ["in_progress", "on_hold", "todo", "in_review"] as const) {
+      const actions = decide(snap({ tasks: [task("PLG-1", { status, title: "Home" })] }));
+      expect(of(actions, "setStatus")[0]).toMatchObject({ taskId: "t-PLG-1", status: "backlog" });
+      expect(of(actions, "journal").some((j) => j.event === "status" && j.text.includes("Backlog"))).toBe(true);
+    }
+    expect(of(decide(snap({ tasks: [task("PLG-1", { status: "backlog", title: "Home" })] })), "setStatus")).toHaveLength(0);
   });
 
   it("manual pause and missing home do nothing but one journal line", () => {
@@ -598,5 +602,29 @@ describe("relay: one preset choice point, Todo refill, feed events (§19a–§19
     const handoffRun = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "completed", lastMessage: "Из бэклога: PLG-6 — нужна по плану\nИз бэклога: PLG-6 — повтор\nПервой: нет" });
     const journals = of(decide(snap({ tasks: backlogBoard(), openRuns: [handoffRun] })), "journal").filter((j) => j.event === "backlog");
     expect(journals).toEqual([expect.objectContaining({ text: "Из бэклога: PLG-6 — нужна по плану.", taskId: "t-PLG-6", actor: handoffRun.agentId })]);
+  });
+});
+
+describe("relay: blocked tasks stay in Todo, On Hold only for people (owner's correction to decision 14)", () => {
+  it("65: Todo with `waiting` or `rethink` is not queued and not counted for todoMin", () => {
+    const tasks = [task("PLG-5", { labels: ["waiting"] }), task("PLG-6", { labels: ["rethink"] }), task("PLG-7")];
+    expect(buildQueue(snap({ tasks })).map((i) => i.task.key)).toEqual(["PLG-7"]);
+    // Two of three Todo tasks are blocked: below todoMin 2 → refill from Backlog.
+    const withBacklog = [...tasks, task("PLG-8", { status: "backlog" })];
+    expect(of(decide(snap({ tasks: withBacklog, cfg: config({ todoMin: 2 }) })), "launchHandoff")[0]!.refill).toEqual({ todo: 1, min: 2 });
+  });
+
+  it("66: the executor marked its task `waiting` and put it back to Todo → run closed as waiting, report to the handoff", () => {
+    const r = run({ role: "executor", taskId: "t-PLG-5", agentId: "a-5" });
+    const t = task("PLG-5", { labels: ["waiting"], comments: [comment({ body: "Ждёт PLG-9: нужен API.\nПредлагаю следующим: PLG-9", threadId: "a-5", createdAt: iso(MIN) })] });
+    const closeAction = of(decide(snap({ tasks: [t], openRuns: [r] })), "closeRun")[0]!;
+    expect(closeAction).toMatchObject({ outcome: "waiting", suggestion: "PLG-9" });
+  });
+
+  it("67: an agent started by hand on a blocked task keeps its place, one note in the feed", () => {
+    const t = task("PLG-5", { status: "in_progress", labels: ["waiting"], threads: [{ threadId: "m-1", liveStatus: "working", workspaceId: null, presetName: "Dev", attachedAt: iso(MIN) }] });
+    const actions = decide(snap({ tasks: [t, task("PLG-6")], live: new Map([["m-1", agent("m-1")]]) }));
+    expect(of(actions, "launchExecutor")).toHaveLength(0); // concurrency 1 is taken
+    expect(of(actions, "journal").filter((j) => j.onceKey === "manual-blocked:t-PLG-5:m-1")).toHaveLength(1);
   });
 });

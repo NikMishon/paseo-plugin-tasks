@@ -117,12 +117,12 @@ describe("relay flow", () => {
 
   function board() {
     const project = domain.createProject({ name: "Factory", prefix: "PLG", color: "blue", linkedBbProjectId: "prj_demo" }).project;
-    const make = (title: string, status: "todo" | "on_hold" | "in_review" = "todo", priority: "none" | "high" = "none") => {
+    const make = (title: string, status: "todo" | "on_hold" | "in_review" | "backlog" = "todo", priority: "none" | "high" = "none") => {
       const created = domain.createTask({ projectId: project.id, title, status, priority });
       if (!created.ok) throw new Error("task");
       return created.task;
     };
-    const home = make("Home", "on_hold");
+    const home = make("Home", "backlog");
     preset("Dev", "claude");
     preset("Review Codex", "codex");
     preset("Handoff", "claude");
@@ -223,7 +223,8 @@ describe("relay flow", () => {
     expect(handoff!.prompt).toContain("Ты передающий эстафеты «factory»");
     expect(handoff!.prompt).toContain("Сделано, тесты 12/12.");
     expect(store.tasks.listTaskThreads(home.id).map((t) => t.threadId)).toContain(handoff!.agentId);
-    expect(store.tasks.getTask(home.id)?.status).toBe("on_hold");
+    // 69: delegate would move the home task to In Progress; it stays in Backlog.
+    expect(store.tasks.getTask(home.id)?.status).toBe("backlog");
 
     await agentSays(reviewer!.agentId, work.id, "Прогнал тесты 12/12, критерии выполнены.\nВердикт: принято");
     await turnEnds(reviewer!.agentId);
