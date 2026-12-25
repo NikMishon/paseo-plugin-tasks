@@ -114,5 +114,7 @@ export type Action =
   // A Done/Canceled card: its idle agents and its workspace go to the archive (local now, worktree in stage 3).
   | { kind: "archiveCard"; taskId: string; workspaceIds: string[]; agentIds: string[] }
   | { kind: "chainState"; patch: Partial<Omit<ChainState, "chainId">> }
+  // What the pass saw, for `relay status` and the board button; act does nothing with it.
+  | { kind: "summary"; paused: boolean; asleep: boolean; working: number; queued: number; blocked: ("paused" | "hours" | "launches" | "maxAgents")[] }
   // A journal line is also an event of the feed (§19c): type, task and who decided.
   | { kind: "journal"; text: string; onceKey?: string; event?: EventType; taskId?: string; actor?: string };

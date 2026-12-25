@@ -65,10 +65,9 @@ export function decide(s: ChainSnapshot): Action[] {
     actions.push({ kind: "journal", text, onceKey, event, taskId, actor });
 
   if (!chain.enabled) return actions;
-  if (chain.paused) {
-    journal(`Пауза вручную (paused в relay.json).`, `paused:${chain.id}:${today}`, "pause");
-    return actions;
-  }
+  // Pause (button, `paseo-tasks relay pause`, or paused in relay.json): runs at work
+  // finish their turn and are read as usual; nothing new starts and no agent is prompted.
+  const paused = s.state.paused ?? chain.paused;
   if (!s.home) {
     journal(`Задача-дом ${chain.homeTask} не найдена: цепочка не работает.`, `nohome:${chain.id}:${today}`, "error");
     return actions;
@@ -466,10 +465,11 @@ export function decide(s: ChainSnapshot): Action[] {
   const planChanged = chain.planFile !== null && s.planMtime !== null && s.planMtime !== s.state.planMtimeSeen;
   const refillNeeded = refillWanted && refillSeen !== refillFingerprint;
   const handoffNeeded = s.unhandedReports.length > 0 || planChanged || refillNeeded || handoffRetryOf !== null;
-  const blocked = new Set<"hours" | "launches" | "maxAgents">();
+  const blocked = new Set<"paused" | "hours" | "launches" | "maxAgents">();
   let launched = 0;
   if (handoffNeeded && !handoffOpen) {
-    if (!hours) blocked.add("hours");
+    if (paused) blocked.add("paused");
+    else if (!hours) blocked.add("hours");
     else if (launchesLeft <= 0) blocked.add("launches");
     else if (boardWorking() >= config.maxAgents) blocked.add("maxAgents");
     else {
@@ -499,6 +499,10 @@ export function decide(s: ChainSnapshot): Action[] {
   });
   let firstConsumed = false;
   for (const item of queue) {
+    if (paused) {
+      blocked.add("paused");
+      break;
+    }
     const urgent = item.group === 1;
     if (item.kind === "executor" && handoffOpen && !urgent) continue;
     if (!hours && !urgent) {
@@ -562,6 +566,11 @@ export function decide(s: ChainSnapshot): Action[] {
   }
 
   // ── Pause notices and sleep ──────────────────────────────────────────
+  if (paused) {
+    for (let i = actions.length - 1; i >= 0; i -= 1) if (actions[i]!.kind === "send") actions.splice(i, 1);
+    // The button and the CLI write their own event; the file default is noted here once a day.
+    if (s.state.paused === null) journal("Пауза (paused в relay.json): новые запуски не начинаются, работающие доделывают ход.", `paused:${chain.id}:${today}`, "pause");
+  }
   if (blocked.has("hours")) journal("Пауза: нерабочие часы.", `pause:hours:${chain.id}:${today}`, "pause");
   if (blocked.has("launches")) {
     journal(`Пауза: лимит запусков ${chain.limits.launchesPerDay} в сутки исчерпан.`, `pause:launches:${chain.id}:${today}`, "pause");
@@ -572,16 +581,25 @@ export function decide(s: ChainSnapshot): Action[] {
   }
   const openLeft = s.openRuns.some((r) => !closed.has(r.id));
   // Sleep only in a quiet pass: a run closed or a status set now may bring work on the next one.
-  const idle = !openLeft && closed.size === 0 && touched.size === 0 && launched === 0 && queue.length === 0 && !handoffNeeded && chainWorking === 0 && !handoffOpen;
+  const idle = !paused && !openLeft && closed.size === 0 && touched.size === 0 && launched === 0 && queue.length === 0 && !handoffNeeded && chainWorking === 0 && !handoffOpen;
   if (idle && !s.state.asleepSince) {
     const at = new Date(now).toISOString();
     actions.push({ kind: "chainState", patch: { asleepSince: at } });
     journal("Сон: работы нет.", undefined, "sleep");
     notify(home.key, "работы нет, цепочка спит. Новая задача в Todo или ответ в задаче-доме её разбудит.", `notify:sleep:${chain.id}:${at}`);
-  } else if (!idle && s.state.asleepSince && (launched > 0 || queue.length > 0 || handoffNeeded)) {
+  } else if (!paused && !idle && s.state.asleepSince && (launched > 0 || queue.length > 0 || handoffNeeded)) {
     actions.push({ kind: "chainState", patch: { asleepSince: null } });
     journal("Цепочка проснулась: есть работа.", undefined, "sleep");
   }
+  const asleep = paused ? Boolean(s.state.asleepSince) : idle || (Boolean(s.state.asleepSince) && launched === 0 && queue.length === 0 && !handoffNeeded);
+  actions.push({
+    kind: "summary",
+    paused,
+    asleep,
+    working: chainWorking + (handoffOpen ? 1 : 0),
+    queued: queue.length,
+    blocked: [...blocked],
+  });
   return actions;
 }
 

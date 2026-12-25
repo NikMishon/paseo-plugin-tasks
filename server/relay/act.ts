@@ -82,6 +82,8 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
       return `состояние цепочки ${JSON.stringify(action.patch)}`;
     case "journal":
       return action.text;
+    case "summary":
+      return `сводка: работает ${action.working}, в очереди ${action.queued}`;
   }
 }
 
@@ -161,6 +163,7 @@ export async function act(actions: readonly Action[], ctx: ActContext): Promise<
   };
 
   for (const action of actions) {
+    if (action.kind === "summary") continue;
     try {
       if (action.kind === "journal") {
         journalOnce(action.text, action.onceKey, { type: action.event, taskId: action.taskId, actor: action.actor });
@@ -196,7 +199,7 @@ export async function act(actions: readonly Action[], ctx: ActContext): Promise<
 }
 
 // Returns false when the action turned out to be a no-op (already done once, task gone).
-async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActContext, journal: Journal): Promise<boolean | void> {
+async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>, ctx: ActContext, journal: Journal): Promise<boolean | void> {
   const { store, domain, paseo, state, config, chain, snapshot } = ctx;
   const task = (id: string) => store.tasks.getTask(id);
   const presetByName = (name: string) => store.tasks.listPresets().find((p) => p.name === name);
