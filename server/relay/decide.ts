@@ -61,6 +61,9 @@ export function decide(s: ChainSnapshot): Action[] {
   const label = (key: LabelKey) => labelName(config, key);
   const has = (task: TaskView, key: LabelKey) => task.labels.includes(label(key));
   const blockedInTodo = (task: TaskView) => isBlocked(task, has);
+  // A Todo task an executor may take: counted for todoMin, fit to be named first.
+  const isReadyTodo = (task: TaskView) =>
+    task.status === "todo" && !has(task, "question") && !has(task, "owner") && !has(task, "epic") && !blockedInTodo(task);
   const journal = (text: string, onceKey?: string, event?: EventType, taskId?: string, actor?: string) =>
     actions.push({ kind: "journal", text, onceKey, event, taskId, actor });
 
@@ -338,7 +341,9 @@ export function decide(s: ChainSnapshot): Action[] {
               ? `статус ${STATUS_LABELS[task.status]}, а нужен Todo`
               : has(task, "question")
                 ? "у задачи метка question"
-                : busy.has(task.id)
+                : !isReadyTodo(task)
+                  ? "задача не готова к работе (owner, epic, waiting или rethink)"
+                  : busy.has(task.id)
                   ? "на задаче уже работает агент"
                   : null;
         if (problem) {
@@ -399,7 +404,7 @@ export function decide(s: ChainSnapshot): Action[] {
 
   // ── Refill from Backlog (§19b) ───────────────────────────────────────
   const inChain = (task: TaskView) => chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase());
-  const readyTodo = tasks.filter((t) => inChain(t) && t.status === "todo" && !has(t, "question") && !has(t, "owner") && !has(t, "epic") && !blockedInTodo(t)).length;
+  const readyTodo = tasks.filter((t) => inChain(t) && isReadyTodo(t)).length;
   const backlog = tasks.filter((t) => inChain(t) && t.status === "backlog" && !has(t, "later"));
   const refillWanted = chain.todoMin > 0 && readyTodo < chain.todoMin && backlog.length > 0;
   const refillFingerprint = `${chain.todoMin}|${readyTodo}|${backlog.map((t) => t.id).sort().join(",")}`;
@@ -421,7 +426,13 @@ export function decide(s: ChainSnapshot): Action[] {
       if (seenKeys.has(pick.key)) continue;
       seenKeys.add(pick.key);
       const picked = byKey.get(pick.key);
-      journal(`Из бэклога: ${pick.key}${pick.why ? ` — ${pick.why}` : ""}.`, `backlog:${run.id}:${pick.key}`, "backlog", picked?.id, run.agentId ?? undefined);
+      // Only a task that really left Backlog goes to the feed, once per task (PLG-30): a handoff
+      // that named it without moving it, or a later one that names it again, writes nothing new.
+      if (picked && picked.status === "backlog") {
+        journal(`Передающий назвал ${pick.key} «из бэклога», но задача осталась в Backlog.`, `backlog-unmoved:${run.id}:${pick.key}`, "note", picked.id, run.agentId ?? undefined);
+        continue;
+      }
+      journal(`Из бэклога: ${pick.key}${pick.why ? ` — ${pick.why}` : ""}.`, `backlog:${picked?.id ?? pick.key}`, "backlog", picked?.id, run.agentId ?? undefined);
     }
   }
 
@@ -506,7 +517,39 @@ export function decide(s: ChainSnapshot): Action[] {
   // Owner replies (§10.3): a new owner comment on a task that waits on the owner, or in the home task.
   const replies = ownerReplies(s, has);
   if (s.state.ownerSeen === null) actions.push({ kind: "chainState", patch: { ownerSeen: new Date(now).toISOString() } });
-  const handoffNeeded = s.unhandedReports.length > 0 || planChanged || refillNeeded || handoffRetryOf !== null || inbox.length > 0 || replies.length > 0;
+  // Every handoff counts against launchesPerDay and the provider's quota (PLG-30): reports and
+  // refill wake it only when its answer can change what runs next.
+  // The last choice still waits in Todo (a slot or the shared folder is taken): a new handoff
+  // would name it again. Reports wait for the next handoff unless one suggests another ready task.
+  const pendingFirst = (() => {
+    const first = s.state.firstTaskId ? byId.get(s.state.firstTaskId) : undefined;
+    return first && inChain(first) && isReadyTodo(first) && !busy.has(first.id) && !touched.has(first.id) ? first : null;
+  })();
+  const suggestsOther = (report: RelayRun) => {
+    const key = report.suggestion?.trim().split(/\s+/)[0]?.toUpperCase();
+    const suggested = key ? byKey.get(key) : undefined;
+    return Boolean(suggested && suggested.id !== pendingFirst?.id && inChain(suggested) && isReadyTodo(suggested) && !busy.has(suggested.id));
+  };
+  const reportsNeed = s.unhandedReports.length > 0 && (!pendingFirst || s.unhandedReports.some(suggestsOther));
+  if (s.unhandedReports.length > 0 && !reportsNeed) {
+    const keys = s.unhandedReports.map((r) => byId.get(r.taskId)?.key ?? r.taskId);
+    journal(
+      `Передающий не нужен: его выбор ${pendingFirst!.key} ещё ждёт запуска. Отчёты ${keys.join(", ")} прочитает следующий.`,
+      `handoff-held:${pendingFirst!.id}:${s.unhandedReports.map((r) => r.id).join(",")}`,
+      "note",
+      pendingFirst!.id,
+    );
+  }
+  // Refill alone: an executor at work brings the handoff with its report (refill goes along),
+  // a waiting choice means the queue has work; otherwise not more often than refillEveryMinutes.
+  // An empty Todo is refilled at once.
+  const executorAtWork = s.openRuns.some((r) => r.role === "executor");
+  const lastHandoffAt = [...(s.taskRuns.get(home.id) ?? []), ...s.openRuns]
+    .filter((r) => r.role === "handoff")
+    .reduce((latest, r) => Math.max(latest, Date.parse(r.startedAt)), 0);
+  const refillAlone =
+    refillNeeded && (readyTodo === 0 || (!pendingFirst && !executorAtWork && now - lastHandoffAt >= chain.refillEveryMinutes * MINUTE));
+  const handoffNeeded = reportsNeed || planChanged || refillAlone || handoffRetryOf !== null || inbox.length > 0 || replies.length > 0;
   const blocked = new Set<"paused" | "hours" | "launches" | "maxAgents">();
   let launched = 0;
   if (handoffNeeded && !handoffOpen) {

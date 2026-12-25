@@ -417,6 +417,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         refill: action.refill ?? null,
         ownerReplies: replies,
         inbox: (action.inbox ?? []).map((id) => snapshot.tasks.find((t) => t.id === id)).filter((t): t is NonNullable<typeof t> => Boolean(t)).map((t) => `${t.key} · ${t.title}`),
+        pendingFirst: snapshot.tasks.find((t) => t.id === snapshot.state.firstTaskId && t.status === "todo")?.key ?? null,
       });
       let started: { threadId: string; workspaceId: string | null };
       const homeStatus = store.tasks.getTask(home.id)?.status;
