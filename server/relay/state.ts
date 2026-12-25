@@ -2,6 +2,7 @@
 // CREATE TABLE IF NOT EXISTS, outside upstream MIGRATIONS and FORK_COLUMNS.
 import { randomUUID } from "node:crypto";
 import type { PluginDatabase } from "../sqlite";
+import { initOutbox } from "./outbox";
 
 export type RunRole = "executor" | "reviewer" | "handoff";
 export type RunOutcome =
@@ -46,6 +47,9 @@ export interface RelayRun {
   handedOffTo: string | null;
   // Reviewer's own temporary copy (JSON of ReviewCopy), removed when the run is over (§14.1).
   reviewCopy: string | null;
+  // Where headBefore was read: the executor's folder and branch (JSON), so a reviewer
+  // working in its own copy is checked against the executor's branch, not the copy (§14.1).
+  headRef: string | null;
 }
 
 export interface ChainState {
@@ -131,6 +135,7 @@ type RunRow = {
   nudge_turns: number | null;
   handed_off_to: string | null;
   review_copy?: string | null;
+  head_ref?: string | null;
 };
 
 const fromRow = (row: RunRow): RelayRun => ({
@@ -159,6 +164,7 @@ const fromRow = (row: RunRow): RelayRun => ({
   nudgeTurns: row.nudge_turns,
   handedOffTo: row.handed_off_to,
   reviewCopy: row.review_copy ?? null,
+  headRef: row.head_ref ?? null,
 });
 
 export function initRelaySchema(db: PluginDatabase): void {
@@ -235,20 +241,22 @@ export function initRelaySchema(db: PluginDatabase): void {
   if (!columns.includes("owner_seen")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN owner_seen TEXT");
   const runColumns = db.prepare<[], { name: string }>("PRAGMA table_info(relay_runs)").all().map((c) => c.name);
   if (!runColumns.includes("review_copy")) db.exec("ALTER TABLE relay_runs ADD COLUMN review_copy TEXT");
+  if (!runColumns.includes("head_ref")) db.exec("ALTER TABLE relay_runs ADD COLUMN head_ref TEXT");
 }
 
 export type NewRun = Pick<RelayRun, "chainId" | "role" | "taskId"> &
-  Partial<Pick<RelayRun, "agentId" | "workspaceId" | "presetName" | "provider" | "attempt" | "reason" | "headBefore" | "startedAt">>;
+  Partial<Pick<RelayRun, "agentId" | "workspaceId" | "presetName" | "provider" | "attempt" | "reason" | "headBefore" | "headRef" | "startedAt">>;
 
 export function createRelayState(db: PluginDatabase) {
   initRelaySchema(db);
+  initOutbox(db);
   const nowIso = () => new Date().toISOString();
 
   function insertRun(input: NewRun): RelayRun {
     const id = randomUUID();
     db.prepare(
-      `INSERT INTO relay_runs (id, chain_id, role, task_id, agent_id, workspace_id, preset_name, provider, attempt, reason, head_before, started_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO relay_runs (id, chain_id, role, task_id, agent_id, workspace_id, preset_name, provider, attempt, reason, head_before, head_ref, started_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.chainId,
@@ -261,6 +269,7 @@ export function createRelayState(db: PluginDatabase) {
       input.attempt ?? 1,
       input.reason ?? null,
       input.headBefore ?? null,
+      input.headRef ?? null,
       input.startedAt ?? nowIso(),
     );
     return getRun(id)!;
