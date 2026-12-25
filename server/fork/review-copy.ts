@@ -153,7 +153,8 @@ async function newest(repo: string, commits: readonly string[]): Promise<string>
 }
 
 // Repositories and commits the executor named in its report (PLG-28): the executor's repository,
-// the ones nested in it, and any repository whose absolute path the report gives. A repository gets
+// the ones nested in it, and any repository whose absolute path the report gives (only when the first
+// two know none of the named commits). A repository gets
 // the newest of the commits it knows; when the report names no commit, a branch found in exactly one
 // repository gives its tip.
 // Keyed by the repository's git common dir, so a worktree and its main copy are one repository.
@@ -164,16 +165,19 @@ export async function findReviewTargets(sourceDir: string, report: string): Prom
   const candidates: string[] = [];
   const root = await toplevel(sourceDir);
   if (root) candidates.push(root, ...(await nestedRepos(root)));
+  const localCount = candidates.length;
   for (const path of words.paths) {
     const top = await toplevel(path);
     if (top) candidates.push(top);
   }
+  const external = new Set<string>();
   const seen = new Set<string>();
   const branchOnly: [string, ReviewTarget][] = [];
-  for (const repo of candidates) {
+  for (const [index, repo] of candidates.entries()) {
     const key = await commonDir(repo);
     if (!key || seen.has(key)) continue;
     seen.add(key);
+    if (index >= localCount) external.add(key);
     const commits: string[] = [];
     for (const word of words.commits) {
       const full = await git(repo, ["rev-parse", "--verify", "-q", `${word}^{commit}`]).catch(() => "");
@@ -199,6 +203,10 @@ export async function findReviewTargets(sourceDir: string, report: string): Prom
   // A branch without a commit is a weaker sign: used only when the report names no commit at all
   // and the branch is in one repository (not «main» of every one of them).
   if (targets.size === 0 && branchOnly.length === 1) targets.set(...branchOnly[0]!);
+  // A separate repository is copied only when the workspace and its nested repositories know none of
+  // the commits: a report that merely mentions another task's repository (a path and a commit quoted
+  // from its check) must not cost a heavy copy with submodules.
+  if ([...targets.keys()].some((key) => !external.has(key))) for (const key of external) targets.delete(key);
   return targets;
 }
 

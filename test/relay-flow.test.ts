@@ -743,6 +743,18 @@ describe("relay flow", () => {
       expect((await findReviewTargets(tempDir, "Сделано, ветка main.")).size).toBe(0);
     });
 
+    it("a separate repository merely mentioned next to work in the workspace gets no copy", async () => {
+      const inner = join(tempDir, "plugins", "inner");
+      const fixed = await commitIn(inner, "code.ts", "inner v1");
+      const app = join(outerDir, "app");
+      const quoted = await commitIn(app, "app.ts", "app v1");
+      const { findReviewTargets } = await import("../server/fork/review-copy");
+      const report = `Сделано: коммит ${fixed.slice(0, 7)}. Проверил на отчёте другой задачи: ${app} @ ${quoted.slice(0, 8)}.`;
+      expect([...(await findReviewTargets(tempDir, report)).values()].map((t) => t.repo)).toEqual([inner]);
+      // Only the separate repository knows a commit: it is copied.
+      expect([...(await findReviewTargets(tempDir, `Работа в ${app}, коммит ${quoted.slice(0, 8)}.`)).values()].map((t) => t.repo)).toEqual([app]);
+    });
+
     it("a report without commits: the reviewer is told to cut the copy himself and where from", async () => {
       const { reviewer } = await toReview("Сделано, всё работает.\nПредлагаю следующим: нет");
       expect(reviewer.prompt).toContain("код не нашёл ни одного коммита");
