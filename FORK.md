@@ -13,9 +13,14 @@ Paseo plugin tracks that branch.
   `--quota-source`, Manage → Presets).
 - Permission modes for custom providers come from the provider's own mode list.
 - Task panel default preset (`shared/project-presets.ts`, `server/project-presets.ts`): the project's
-  auto-start preset, else the preset its tasks were last dispatched to, else the first; the
-  project's presets are listed first. A new-worktree preset whose base branch the repository
-  lacks is refused with a clear error before the worktree is created.
+  auto-start preset, else the preset its tasks were last started with, else the first; the
+  project's presets are listed first. There is no default (Dispatch stays off unless a preset is
+  picked by hand) until the presets, the projects and, when needed, the recent presets have loaded.
+  "Last started with" is recorded by `delegate` (new agent and hand-over, two lines marked
+  `// fork: last preset used (FORK.md)`) in the fork's own table `fork_preset_uses`, created with
+  `CREATE TABLE IF NOT EXISTS` by `server/project-presets.ts`, outside `MIGRATIONS` and
+  `FORK_COLUMNS`; older dispatches come from `task_threads`. A new-worktree preset whose base
+  branch the repository lacks is refused with a clear error before the worktree is created.
 
 ## Schema rule
 

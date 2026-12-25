@@ -49,7 +49,7 @@ import {
   type Task,
   type WaitingRequest,
 } from "../shared/contract";
-import { orderPresetsForProject, projectRecentPresetsRpc } from "../shared/project-presets";
+import { loaded, presetPanelState, projectRecentPresetsRpc } from "../shared/project-presets";
 import {
   formatRelativeTime,
   LabelPill,
@@ -190,7 +190,8 @@ export function TaskDetailView({
   const [notifyAgent, setNotifyAgent] = useState(true);
   const [postingComment, setPostingComment] = useState(false);
 
-  const [selectedPresetId, setSelectedPresetId] = useState<string | null>(null);
+  // Fork: a preset picked by hand holds only for the task it was picked on.
+  const [pickedPreset, setPickedPreset] = useState<{ taskId: string; presetId: string } | null>(null);
   const [extraInstructions, setExtraInstructions] = useState("");
   // null: start a new agent; otherwise hand the preset to this attached session.
   const [delegateTarget, setDelegateTarget] = useState<string | null>(null);
@@ -216,11 +217,6 @@ export function TaskDetailView({
       setDueDraft(task.dueDate ?? "");
     }
   }, [task, editingHeader]);
-
-  // A preset picked by hand holds only for the task it was picked on.
-  useEffect(() => {
-    setSelectedPresetId(null);
-  }, [task?.id]);
 
   const invalidateAll = () => {
     void queryClient.invalidateQueries({ queryKey: ["tasks"] });
@@ -285,15 +281,15 @@ export function TaskDetailView({
   const inUnsorted =
     projects.find((p) => p.id === task?.projectId)?.prefix === UNSORTED_PREFIX;
   const currentProject = projects.find((p) => p.id === task.projectId);
-  // Fork: the project's own presets come first and the first one is the default.
-  const presets = orderPresetsForProject(
-    presetsQuery.data?.presets ?? [],
-    currentProject,
-    recentPresetsQuery.data?.presetNames,
-  );
-  const activePresetId = presets.some((p) => p.id === selectedPresetId)
-    ? selectedPresetId
-    : (presets[0]?.id ?? null);
+  // Fork: the project's own presets come first; the first is the default once
+  // the data deciding it has loaded (shared/project-presets.ts).
+  const { presets, activePresetId, waiting: presetsWaiting } = presetPanelState({
+    presets: loaded(presetsQuery, (d) => d.presets),
+    project: loaded(projectsQuery, () => currentProject ?? null),
+    recent: loaded(recentPresetsQuery, (d) => d.presetIds),
+    taskId: task.id,
+    picked: pickedPreset,
+  });
   const projectLabels = labelsQuery.data?.labels ?? [];
   const subtasks = subtasksQuery.data?.tasks ?? [];
   const comments = commentsQuery.data?.comments ?? [];
@@ -1020,7 +1016,7 @@ export function TaskDetailView({
               <Pressable
                 key={preset.id}
                 accessibilityRole="button"
-                onPress={() => setSelectedPresetId(preset.id)}
+                onPress={() => setPickedPreset({ taskId: task.id, presetId: preset.id })}
                 style={{
                   paddingHorizontal: 9,
                   paddingVertical: 5,
@@ -1093,6 +1089,14 @@ export function TaskDetailView({
             fontSize: 12,
           }}
         />
+
+        {presetsWaiting ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+            {presetsWaiting === "loading"
+              ? "Loading this project's presets…"
+              : "Couldn't load this project's presets. Pick one above to dispatch."}
+          </Text>
+        ) : null}
 
         <Pressable
           accessibilityRole="button"

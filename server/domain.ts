@@ -26,7 +26,7 @@ import type {
   WaitingRequest,
 } from "../shared/contract";
 import { findPlaybookStage, readPlaybookRuns } from "./playbook-runs";
-import { describeMissingBaseBranch, listProjectRecentPresetNames } from "./project-presets";
+import { describeMissingBaseBranch, listProjectRecentPresetIds, recordPresetUse } from "./project-presets";
 import {
   choosePresetByQuota,
   describeQuotaChoice,
@@ -1070,7 +1070,7 @@ export function createDomainHandlers(
       return { projects: store.tasks.listProjects(input.folderId) };
     },
     projectRecentPresets(input: { projectId: string }) {
-      return { presetNames: listProjectRecentPresetNames(store.db, input.projectId) };
+      return { presetIds: listProjectRecentPresetIds(store.db, input.projectId, store.tasks.listPresets()) };
     },
     async listPaseoProjects(paseoOverride?: PaseoApi | null) {
       const paseo = paseoOverride ?? getPaseo();
@@ -1754,7 +1754,9 @@ export function createDomainHandlers(
 
 
       if (input.threadId) {
-        return handOverToSession(store, paseo, task, preset, input.threadId, prompt);
+        const handed = await handOverToSession(store, paseo, task, preset, input.threadId, prompt);
+        recordPresetUse(store.db, task.projectId, requested.id); // fork: last preset used (FORK.md)
+        return handed;
       }
 
 
@@ -1880,6 +1882,7 @@ export function createDomainHandlers(
           threadId: agent.id,
           body: `Dispatched to ${preset.name}${describeQuotaChoice(quotaChoice)}`,
         });
+        recordPresetUse(store.db, task.projectId, requested.id); // fork: last preset used (FORK.md)
         return thread;
       });
 
