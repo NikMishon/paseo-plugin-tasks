@@ -473,7 +473,7 @@ export async function runTasksCli(
 
     const [cmd0, cmd1, ...restPos] = parsed.positionals;
     const twoWord = `${cmd0} ${cmd1 ?? ""}`.trim();
-    if (cmd0 === "relay") return runRelayCli(cmd1, wantJson, invokingThreadId, store); // fork: relay (FORK.md)
+    if (cmd0 === "relay") return runRelayCli(cmd1, wantJson, invokingThreadId, store, (name) => getFlag(parsed, name)); // fork: relay (FORK.md)
 
     if (cmd0 === "status") {
       const payload = { name: "Tasks", version: "0.1.0" };

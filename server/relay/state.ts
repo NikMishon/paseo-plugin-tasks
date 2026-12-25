@@ -84,7 +84,10 @@ export type EventType =
   | "pause"
   | "sleep"
   | "error"
-  | "note";
+  | "note"
+  // Written by agents with `paseo-tasks relay event` (server/fork/cli.ts): the factory engineer's duty run and daily review.
+  | "duty"
+  | "improve";
 
 export interface RelayEvent {
   id: number;
