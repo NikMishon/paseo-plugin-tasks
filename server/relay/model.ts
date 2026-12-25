@@ -109,6 +109,9 @@ export type Action =
       refill?: { todo: number; min: number } | null;
       // Inbox cards to sort into their projects (chain.inbox).
       inbox?: string[];
+      // Owner comments to read (comment ids) and the newest one's time, the next cursor (§10.3).
+      ownerReplies?: string[];
+      ownerSeen?: string;
     }
   | { kind: "send"; agentId: string; text: string; onceKey: string; nudgeTaskId?: string; nudgeRunId?: string; nudgeTurns?: number }
   | { kind: "notify"; taskKey: string; message: string; onceKey: string }

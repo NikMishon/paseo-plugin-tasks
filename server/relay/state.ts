@@ -44,6 +44,8 @@ export interface RelayRun {
   lastMessage: string | null;
   nudgeTurns: number | null;
   handedOffTo: string | null;
+  // Reviewer's own temporary copy (JSON of ReviewCopy), removed when the run is over (§14.1).
+  reviewCopy: string | null;
 }
 
 export interface ChainState {
@@ -54,6 +56,8 @@ export interface ChainState {
   lastJournal: string | null;
   // Todo/Backlog fingerprint the last handoff saw, so a refill wakes it once (§19b).
   refillSeen: string | null;
+  // Newest owner comment already handed to a handoff (owner replies wake the chain).
+  ownerSeen: string | null;
   // Pause from the button or `paseo-tasks relay pause` (null: relay.json decides).
   paused: boolean | null;
   pausedAt: string | null;
@@ -126,6 +130,7 @@ type RunRow = {
   last_message: string | null;
   nudge_turns: number | null;
   handed_off_to: string | null;
+  review_copy?: string | null;
 };
 
 const fromRow = (row: RunRow): RelayRun => ({
@@ -153,6 +158,7 @@ const fromRow = (row: RunRow): RelayRun => ({
   lastMessage: row.last_message,
   nudgeTurns: row.nudge_turns,
   handedOffTo: row.handed_off_to,
+  reviewCopy: row.review_copy ?? null,
 });
 
 export function initRelaySchema(db: PluginDatabase): void {
@@ -226,6 +232,9 @@ export function initRelaySchema(db: PluginDatabase): void {
   if (!columns.includes("paused")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN paused INTEGER");
   if (!columns.includes("paused_at")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN paused_at TEXT");
   if (!columns.includes("paused_by")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN paused_by TEXT");
+  if (!columns.includes("owner_seen")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN owner_seen TEXT");
+  const runColumns = db.prepare<[], { name: string }>("PRAGMA table_info(relay_runs)").all().map((c) => c.name);
+  if (!runColumns.includes("review_copy")) db.exec("ALTER TABLE relay_runs ADD COLUMN review_copy TEXT");
 }
 
 export type NewRun = Pick<RelayRun, "chainId" | "role" | "taskId"> &
@@ -346,7 +355,7 @@ export function createRelayState(db: PluginDatabase) {
   function getChainState(chainId: string): ChainState {
     db.prepare("INSERT OR IGNORE INTO relay_chain_state (chain_id) VALUES (?)").run(chainId);
     const row = db
-      .prepare<[string], { chain_id: string; asleep_since: string | null; first_task_id: string | null; plan_mtime_seen: number | null; last_journal: string | null; refill_seen: string | null; paused: number | null; paused_at: string | null; paused_by: string | null }>(
+      .prepare<[string], { chain_id: string; asleep_since: string | null; first_task_id: string | null; plan_mtime_seen: number | null; last_journal: string | null; refill_seen: string | null; paused: number | null; paused_at: string | null; paused_by: string | null; owner_seen: string | null }>(
         "SELECT * FROM relay_chain_state WHERE chain_id = ?",
       )
       .get(chainId)!;
@@ -357,6 +366,7 @@ export function createRelayState(db: PluginDatabase) {
       planMtimeSeen: row.plan_mtime_seen,
       lastJournal: row.last_journal,
       refillSeen: row.refill_seen,
+      ownerSeen: row.owner_seen ?? null,
       paused: row.paused === null || row.paused === undefined ? null : row.paused !== 0,
       pausedAt: row.paused_at ?? null,
       pausedBy: row.paused_by ?? null,
@@ -371,6 +381,7 @@ export function createRelayState(db: PluginDatabase) {
       planMtimeSeen: "plan_mtime_seen",
       lastJournal: "last_journal",
       refillSeen: "refill_seen",
+      ownerSeen: "owner_seen",
       paused: "paused",
       pausedAt: "paused_at",
       pausedBy: "paused_by",
@@ -379,6 +390,15 @@ export function createRelayState(db: PluginDatabase) {
       const value = typeof raw === "boolean" ? (raw ? 1 : 0) : raw;
       db.prepare(`UPDATE relay_chain_state SET ${columns[key]} = ? WHERE chain_id = ?`).run(value, chainId);
     }
+  }
+
+  function setReviewCopy(runId: string, copy: string | null): void {
+    db.prepare("UPDATE relay_runs SET review_copy = ? WHERE id = ?").run(copy, runId);
+  }
+
+  // Finished runs whose reviewer copy is still on disk.
+  function listLeftoverReviewCopies(): RelayRun[] {
+    return db.prepare<[], RunRow>("SELECT * FROM relay_runs WHERE review_copy IS NOT NULL AND ended_at IS NOT NULL").all().map(fromRow);
   }
 
   // One-shot actions: true the first time a key is seen, false afterwards.
@@ -450,6 +470,8 @@ export function createRelayState(db: PluginDatabase) {
 
   return {
     insertRun,
+    setReviewCopy,
+    listLeftoverReviewCopies,
     getRun,
     listOpenRuns,
     listRunsSince,

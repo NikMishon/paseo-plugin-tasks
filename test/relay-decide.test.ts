@@ -114,7 +114,7 @@ function snap(patch: Partial<ChainSnapshot> & { tasks?: TaskView[]; cfg?: RelayC
     now: NOW,
     config: cfg,
     chain: cfg.chains[0] as ChainConfig,
-    state: { chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null, paused: null, pausedAt: null, pausedBy: null },
+    state: { chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null, ownerSeen: "2026-01-01T00:00:00.000Z", paused: null, pausedAt: null, pausedBy: null },
     home: h,
     live: new Map(),
     openRuns: [],
@@ -829,5 +829,39 @@ describe("relay: the inbox project goes through the handoff (owner 2026-12-26)",
 
     const sorted = decide(snap({ cfg, tasks: [card], inboxTriaged: new Set(["t-UNS-3"]) }));
     expect(of(sorted, "launchExecutor").map((a) => a.taskId)).toEqual(["t-UNS-3"]);
+  });
+});
+
+describe("relay: an owner reply wakes a sleeping chain (§10.3)", () => {
+  const seen = (ownerSeen: string | null, asleepSince: string | null = iso(60 * MIN)) => ({
+    chainId: "factory", asleepSince, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null,
+    ownerSeen, paused: null, pausedAt: null, pausedBy: null,
+  });
+  const answered = (body: string, patch: Partial<CommentView> = {}) =>
+    task("PLG-5", { status: "on_hold", labels: ["question"], comments: [comment({ kind: "user", authorName: "You", body, createdAt: iso(MIN), ...patch })] });
+
+  it("81: first pass only sets the cursor; a new owner comment then wakes the handoff with the reply", () => {
+    const first = decide(snap({ tasks: [answered("Да, делай")], state: seen(null) }));
+    expect(of(first, "launchHandoff")).toHaveLength(0);
+    expect(of(first, "chainState").some((a) => typeof a.patch.ownerSeen === "string")).toBe(true);
+
+    const woke = decide(snap({ tasks: [answered("Да, делай")], state: seen(iso(10 * MIN)) }));
+    const handoff = of(woke, "launchHandoff")[0]!;
+    expect(handoff.ownerReplies).toHaveLength(1);
+    expect(handoff.ownerSeen).toBe(iso(MIN));
+    expect(of(woke, "chainState").some((a) => a.patch.asleepSince === null)).toBe(true);
+  });
+
+  it("82: a Telegram reply counts, a cli or agent comment does not; old replies and tasks at work do not", () => {
+    const tg = answered("**Владелец ответил в Telegram** (основной аккаунт → рабочий аккаунт)\n\nда", { kind: "user", authorName: "cli" });
+    expect(of(decide(snap({ tasks: [tg], state: seen(iso(10 * MIN)) })), "launchHandoff")).toHaveLength(1);
+    expect(of(decide(snap({ tasks: [answered("заметка", { authorName: "cli" })], state: seen(iso(10 * MIN)) })), "launchHandoff")).toHaveLength(0);
+    expect(of(decide(snap({ tasks: [answered("да")], state: seen(iso(0)) })), "launchHandoff")).toHaveLength(0);
+    const r = run({ role: "executor", taskId: "t-PLG-5" });
+    const atWork = decide(snap({ tasks: [answered("да")], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!)]]), state: seen(iso(10 * MIN)) }));
+    expect(of(atWork, "launchHandoff")).toHaveLength(0);
+    // In the home task the owner's word wakes the chain too.
+    const homeReply = task("PLG-1", { status: "backlog", title: "Home", comments: [comment({ kind: "user", authorName: "You", body: "займитесь PRO", createdAt: iso(MIN) })] });
+    expect(of(decide(snap({ tasks: [homeReply], state: seen(iso(10 * MIN)) })), "launchHandoff")).toHaveLength(1);
   });
 });

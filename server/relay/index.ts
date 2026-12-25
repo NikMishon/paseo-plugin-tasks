@@ -2,7 +2,7 @@
 // with one import, one start call and one stop call; nothing else upstream changes.
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
-import { act, gitHeadOf } from "./act";
+import { act, cleanReviewCopy, gitHeadOf } from "./act";
 import { readRelayConfig, labelName, type RelayConfig } from "./config";
 import { resolveBoard } from "./board";
 import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
@@ -128,6 +128,11 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
     }
     if (!paseo) return false;
     adoptOrphanRuns(deps.store, state);
+    // Reviewer copies left by runs that ended without the usual archive (launch error, restart).
+    for (const run of state.listLeftoverReviewCopies()) {
+      if (run.workspaceId) await paseo.workspaces.archive(run.workspaceId).catch(() => null);
+      await cleanReviewCopy(state, run);
+    }
     for (const run of state.listOpenRuns()) {
       if (run.agentId && run.lastTurn === "completed" && !run.lastMessage) {
         const text = await fetchLastAssistantText(paseo, run.agentId);

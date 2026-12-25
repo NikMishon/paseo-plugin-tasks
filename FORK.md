@@ -45,6 +45,9 @@ relay.json `paused` is only the default). It watches task changes by wrapping me
   `// fork: relay (FORK.md)`. Its RPCs (`tasks.relay_status`, `tasks.relay_set_paused`) are in
   `shared/relay-contract.ts` and registered by `startRelay`, so `index.server.ts` gets no new line.
 
+- `server/domain.ts` `delegate` (one line + import): `forkTaskWorkspace(...)` from `server/fork/workspace.ts`
+  picks the workspace — a directory asked by the relay (`forkWorkspaceDirectory`: the reviewer's own copy,
+  `server/fork/review-copy.ts`, design §14.1), else the card's live workspace; null → upstream creates one.
 - `server/domain.ts` `delegate`: one workspace per task card. Before `paseo.workspaces.create`
   it takes the task's live workspace (`liveTaskWorkspace` from `server/fork/workspace.ts`:
   the newest non-archived workspace of the task's threads) and starts the agent there; only

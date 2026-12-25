@@ -473,7 +473,10 @@ export function decide(s: ChainSnapshot): Action[] {
   const planChanged = chain.planFile !== null && s.planMtime !== null && s.planMtime !== s.state.planMtimeSeen;
   const refillNeeded = refillWanted && refillSeen !== refillFingerprint;
   const inbox = untriagedInbox(s);
-  const handoffNeeded = s.unhandedReports.length > 0 || planChanged || refillNeeded || handoffRetryOf !== null || inbox.length > 0;
+  // Owner replies (§10.3): a new owner comment on a task that waits on the owner, or in the home task.
+  const replies = ownerReplies(s, has);
+  if (s.state.ownerSeen === null) actions.push({ kind: "chainState", patch: { ownerSeen: new Date(now).toISOString() } });
+  const handoffNeeded = s.unhandedReports.length > 0 || planChanged || refillNeeded || handoffRetryOf !== null || inbox.length > 0 || replies.length > 0;
   const blocked = new Set<"paused" | "hours" | "launches" | "maxAgents">();
   let launched = 0;
   if (handoffNeeded && !handoffOpen) {
@@ -496,6 +499,7 @@ export function decide(s: ChainSnapshot): Action[] {
         planMtime: s.planMtime,
         refill: refillAsk(),
         ...(inbox.length > 0 ? { inbox: inbox.map((t) => t.id) } : {}),
+        ...(replies.length > 0 ? { ownerReplies: replies.map((r) => r.comment.id), ownerSeen: replies.map((r) => r.comment.createdAt).sort().at(-1)! } : {}),
         ...(retry ? { retryOfRunId: retry.id } : {}),
       });
     }
@@ -635,6 +639,28 @@ export function decide(s: ChainSnapshot): Action[] {
 // Stage 1 reads the `waiting` label; stage 2 adds open blocked-by rows.
 function isBlocked(task: TaskView, has: (task: TaskView, key: LabelKey) => boolean): boolean {
   return task.status === "todo" && (has(task, "waiting") || has(task, "rethink"));
+}
+
+// The owner writes from the app ("You") or by Telegram (the bridge's comment header).
+export function isOwnerComment(comment: CommentView): boolean {
+  return (comment.kind === "user" && comment.authorName === "You") || comment.body.startsWith("**Владелец ответил в Telegram**");
+}
+
+// New owner comments the handoff has not seen: on the home task and on tasks that wait on the
+// owner (On Hold, question, owner) with nobody of the relay at work on them. In Review + approve
+// is the owner's acceptance, read by the code itself.
+function ownerReplies(s: ChainSnapshot, has: (task: TaskView, key: LabelKey) => boolean): { task: TaskView; comment: CommentView }[] {
+  const since = s.state.ownerSeen;
+  if (since === null) return [];
+  const out: { task: TaskView; comment: CommentView }[] = [];
+  for (const task of s.tasks) {
+    if (task.status === "done" || task.status === "canceled") continue;
+    const waits = task.id === s.home?.id || task.status === "on_hold" || has(task, "question") || has(task, "owner");
+    if (!waits || (task.status === "in_review" && has(task, "approve"))) continue;
+    if (s.openRuns.some((r) => r.taskId === task.id && r.role !== "handoff")) continue;
+    for (const comment of task.comments) if (comment.createdAt > since && isOwnerComment(comment)) out.push({ task, comment });
+  }
+  return out;
 }
 
 // Todo cards of the inbox project the handoff has not sorted yet.
