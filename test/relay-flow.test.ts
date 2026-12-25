@@ -495,6 +495,28 @@ describe("relay flow", () => {
     expect(json).toMatchObject({ state: "paused", working: 1, detail: "работающие доделывают ход" });
   });
 
+  it("78: version 2 takes every project on the board; one without a Paseo link gets one owner task", async () => {
+    const { make } = board();
+    make("Work");
+    const inbox = domain.createProject({ name: "Unsorted", prefix: "UNS", color: "gray", linkedBbProjectId: null }).project;
+    const stray = domain.createTask({ projectId: inbox.id, title: "Stray", status: "todo" });
+    expect(stray.ok).toBe(true);
+    await writeFile(join(tempDir, "relay.json"), JSON.stringify({
+      version: 2, id: "factory", mode: "live", homeTask: "PLG-1",
+      presets: { executor: "Dev", reviewers: ["Review Codex"], handoff: "Handoff" },
+    }));
+    start();
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(1);
+    expect(fake.created[0]!.prompt).toContain("PLG-2");
+    const asks = store.tasks.listTasks({ projectId: inbox.id }).filter((t) => t.title.includes("Привязать"));
+    expect(asks).toHaveLength(1);
+    expect(store.tasks.listLabels(inbox.id).map((l) => l.name)).toContain("owner");
+    await relay!.reconcileNow();
+    expect(store.tasks.listTasks({ projectId: inbox.id }).filter((t) => t.title.includes("Привязать"))).toHaveLength(1);
+    expect(relay!.state.listEvents({ type: "note" }).some((e) => e.text.startsWith("UNS: проект не привязан"))).toBe(true);
+  });
+
   it("74: relay status without relay.json says the relay is off", async () => {
     board();
     start();

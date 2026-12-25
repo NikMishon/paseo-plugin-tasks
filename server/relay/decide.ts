@@ -370,7 +370,7 @@ export function decide(s: ChainSnapshot): Action[] {
 
   // ── Refill from Backlog (§19b) ───────────────────────────────────────
   const inChain = (task: TaskView) => chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase());
-  const readyTodo = tasks.filter((t) => inChain(t) && t.status === "todo" && !has(t, "question") && !has(t, "epic") && !blockedInTodo(t)).length;
+  const readyTodo = tasks.filter((t) => inChain(t) && t.status === "todo" && !has(t, "question") && !has(t, "owner") && !has(t, "epic") && !blockedInTodo(t)).length;
   const backlog = tasks.filter((t) => inChain(t) && t.status === "backlog" && !has(t, "later"));
   const refillWanted = chain.todoMin > 0 && readyTodo < chain.todoMin && backlog.length > 0;
   const refillFingerprint = `${chain.todoMin}|${readyTodo}|${backlog.map((t) => t.id).sort().join(",")}`;
@@ -378,6 +378,10 @@ export function decide(s: ChainSnapshot): Action[] {
   const refillAsk = () => (refillWanted ? { todo: readyTodo, min: chain.todoMin } : null);
   // A handoff ended: what it saw is now the refill baseline; its Backlog picks go to the feed.
   function handoffDone(run: RelayRun, lastOwn: CommentView | undefined | null) {
+    // Inbox cards it was shown are sorted: moved away, or left to be done in the inbox.
+    for (const card of untriagedInbox(s).filter((t) => t.createdAt <= run.startedAt)) {
+      journal(`Входящие: ${card.key} разобрана, остаётся в ${card.prefix}.`, `inbox:${card.id}`, "note", card.id, run.agentId ?? undefined);
+    }
     if (refillSeen !== refillFingerprint) {
       refillSeen = refillFingerprint;
       actions.push({ kind: "chainState", patch: { refillSeen: refillFingerprint } });
@@ -440,6 +444,8 @@ export function decide(s: ChainSnapshot): Action[] {
   }
 
   // ── Who is at work ───────────────────────────────────────────────────
+  const foreignWriters = new Map<string, number>();
+  const launchedWriters = new Map<string, number>();
   const relayAgents = new Set(s.openRuns.map((r) => r.agentId).filter(Boolean));
   const counted = new Set<string>();
   for (const task of tasks) {
@@ -451,6 +457,8 @@ export function decide(s: ChainSnapshot): Action[] {
         counted.add(agent.id);
         chainWorking += 1;
         busy.add(task.id);
+        // Someone at work outside review may be writing in the project's folder.
+        if (task.status !== "in_review") foreignWriters.set(task.prefix.toUpperCase(), (foreignWriters.get(task.prefix.toUpperCase()) ?? 0) + 1);
         // A blocked task started by hand: not stopped, only noted (§13).
         if (blockedInTodo(task) || (task.status === "in_progress" && has(task, "waiting"))) {
           journal(`${task.key} запущена вручную, хотя ждёт другую задачу.`, `manual-blocked:${task.id}:${agent.id}`, "note", task.id);
@@ -464,7 +472,8 @@ export function decide(s: ChainSnapshot): Action[] {
   const hours = inWorkHours(now, chain.workHours);
   const planChanged = chain.planFile !== null && s.planMtime !== null && s.planMtime !== s.state.planMtimeSeen;
   const refillNeeded = refillWanted && refillSeen !== refillFingerprint;
-  const handoffNeeded = s.unhandedReports.length > 0 || planChanged || refillNeeded || handoffRetryOf !== null;
+  const inbox = untriagedInbox(s);
+  const handoffNeeded = s.unhandedReports.length > 0 || planChanged || refillNeeded || handoffRetryOf !== null || inbox.length > 0;
   const blocked = new Set<"paused" | "hours" | "launches" | "maxAgents">();
   let launched = 0;
   if (handoffNeeded && !handoffOpen) {
@@ -486,6 +495,7 @@ export function decide(s: ChainSnapshot): Action[] {
         reportRunIds: s.unhandedReports.map((r) => r.id),
         planMtime: s.planMtime,
         refill: refillAsk(),
+        ...(inbox.length > 0 ? { inbox: inbox.map((t) => t.id) } : {}),
         ...(retry ? { retryOfRunId: retry.id } : {}),
       });
     }
@@ -536,6 +546,15 @@ export function decide(s: ChainSnapshot): Action[] {
       actions.push({ kind: "ownerAcceptance", taskId: item.task.id, reason: "у проекта нет заготовки проверяющего" });
       continue;
     }
+    // A project without worktrees works in one shared folder: one executor at a time there.
+    if (item.kind === "executor" && !isWorktree(choice.presetName)) {
+      const prefix = item.task.prefix.toUpperCase();
+      if (writersAt(prefix) > 0) {
+        journal(`${prefix}: работа в общей папке проекта, ${item.task.key} ждёт, пока закончит другой исполнитель.`, `shared-folder:${prefix}:${today}`, "note", item.task.id);
+        continue;
+      }
+      launchedWriters.set(prefix, (launchedWriters.get(prefix) ?? 0) + 1);
+    }
     if (item.kind === "reviewer") {
       actions.push({ kind: "launchReviewer", taskId: item.task.id, presetName: choice.presetName, why: choice.why, attempt, round: reviewRound(item.task.id), executorWorkspaceId: executorWorkspace(item.task.id), reportCommentId: executorReport(item.task.id) });
     } else {
@@ -557,6 +576,15 @@ export function decide(s: ChainSnapshot): Action[] {
     chainWorking += 1;
   }
   if (firstConsumed) actions.push({ kind: "chainState", patch: { firstTaskId: null } });
+
+  function isWorktree(presetName: string): boolean {
+    return presetFor(presetName)?.environmentKind === "new-worktree";
+  }
+
+  function writersAt(prefix: string): number {
+    const relay = s.openRuns.filter((r) => r.role === "executor" && !closed.has(r.id) && byId.get(r.taskId)?.prefix.toUpperCase() === prefix).length;
+    return relay + (foreignWriters.get(prefix) ?? 0) + (launchedWriters.get(prefix) ?? 0);
+  }
 
   function executorProviderFor(task: TaskView): string | null {
     const run = allRuns(task.id).filter((r) => r.role === "executor").at(-1);
@@ -609,7 +637,15 @@ function isBlocked(task: TaskView, has: (task: TaskView, key: LabelKey) => boole
   return task.status === "todo" && (has(task, "waiting") || has(task, "rethink"));
 }
 
+// Todo cards of the inbox project the handoff has not sorted yet.
+function untriagedInbox(s: ChainSnapshot): TaskView[] {
+  const inbox = s.chain.inbox?.toUpperCase();
+  if (!inbox) return [];
+  return s.tasks.filter((t) => t.prefix.toUpperCase() === inbox && t.status === "todo" && t.id !== s.home?.id && !s.inboxTriaged.has(t.id));
+}
+
 export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<string>; awaitingOwner?: ReadonlySet<string> } = {}): QueueItem[] {
+  const unsorted = new Set(untriagedInbox(s).map((t) => t.id));
   const { chain, config } = s;
   const tz = chain.workHours?.timezone ?? "UTC";
   const today = dayKey(s.now, tz);
@@ -626,16 +662,17 @@ export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<st
   };
   const items: QueueItem[] = [];
   for (const task of s.tasks) {
-    if (task.id === s.home?.id || options.exclude?.has(task.id)) continue;
+    if (task.id === s.home?.id || options.exclude?.has(task.id) || unsorted.has(task.id)) continue;
     if (!chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase())) continue;
     if (has(task, "epic")) continue; // epics get a lead in stage 4
     if (task.status === "in_review") {
-      if (has(task, "approve") || options.awaitingOwner?.has(task.id) || reviewed(task)) continue;
+      // Owner's attention is the labels approve, owner and question (owner-zones).
+      if (has(task, "approve") || has(task, "owner") || has(task, "question") || options.awaitingOwner?.has(task.id) || reviewed(task)) continue;
       if (runsToday(task.id, "reviewer") >= chain.limits.runsPerTaskPerDay) continue;
       items.push({ task, kind: "reviewer", group: 2, resume: null });
       continue;
     }
-    if (task.status !== "todo" || has(task, "question") || isBlocked(task, has)) continue;
+    if (task.status !== "todo" || has(task, "question") || has(task, "owner") || isBlocked(task, has)) continue;
     if (runsToday(task.id, "executor") >= chain.limits.runsPerTaskPerDay) continue;
     const resume = resumes.get(task.id) ?? null;
     const group = has(task, "urgent") ? 1 : resume ? 3 : 4;

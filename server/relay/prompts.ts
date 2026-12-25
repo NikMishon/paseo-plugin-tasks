@@ -132,6 +132,8 @@ export interface HandoffPromptInput {
   journal: readonly string[];
   // Todo below todoMin (§19b): how many are there and how many are wanted.
   refill?: { todo: number; min: number } | null;
+  // Inbox cards (key · title) to sort into their projects.
+  inbox?: readonly string[];
 }
 
 export function handoffInstructions(input: HandoffPromptInput): string {
@@ -148,6 +150,9 @@ export function handoffInstructions(input: HandoffPromptInput): string {
     section("Последние записи журнала", input.journal),
     ...(input.refill
       ? [`Пополнение: в Todo ${input.refill.todo} из ${input.refill.min} (todoMin). Перенеси из Backlog самые важные по плану и приоритетам, задачи с меткой later не трогай.`]
+      : []),
+    ...(input.inbox && input.inbox.length > 0
+      ? [`${section("Входящие: разбери каждую — перенеси в подходящий проект доски (`paseo-tasks move KEY --project P`, ключ сменится), а если подходящего нет, оставь во входящих: её выполнит исполнитель в рабочем месте входящих", input.inbox)}`]
       : []),
     "Код читает из ответа строки `Из бэклога: <KEY> — почему` (по одной на задачу, которую ты перенёс в Todo) и последнюю строку: `Первой: <KEY> — почему` или `Первой: нет`.",
   ].join("\n\n");

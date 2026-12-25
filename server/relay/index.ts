@@ -3,7 +3,8 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
 import { act, gitHeadOf } from "./act";
-import { readRelayConfig } from "./config";
+import { readRelayConfig, labelName, type RelayConfig } from "./config";
+import { resolveBoard } from "./board";
 import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
 import { relaySetPausedRpc, relayStatusRpc } from "../../shared/relay-contract";
 import { decide } from "./decide";
@@ -136,8 +137,10 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
     const live = await loadLiveAgents(paseo);
     await confirmRunAgents(paseo, live, state.listOpenRuns().map((r) => r.agentId).filter((id): id is string => Boolean(id)));
     let changed = false;
-    for (const chain of config.chains) {
-      if (!chain.enabled) continue;
+    for (const listed of config.chains) {
+      if (!listed.enabled) continue;
+      const { chain, unlinked } = resolveBoard(deps.store, listed);
+      for (const project of unlinked) askToLink(config, chain.id, project);
       const at = now();
       for (const project of chainProjects(deps.store, chain)) {
         if (project.autoStartPresetId && state.once(`autostart-warning:${chain.id}:${project.id}:${project.autoStartPresetId}`)) {
@@ -152,6 +155,25 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
       if (chain.mode === "live" && actions.some((a) => a.kind !== "journal" && a.kind !== "notify" && a.kind !== "send" && a.kind !== "comment" && a.kind !== "archiveCard" && a.kind !== "summary")) changed = true;
     }
     return changed;
+  };
+
+  // A board project without a Paseo project cannot run agents: one event and one owner task.
+  const askToLink = (config: RelayConfig, chainId: string, project: { id: string; prefix: string; name: string }) => {
+    if (!state.once(`unlinked:${project.id}`)) return;
+    const owner = labelName(config, "owner");
+    let label = deps.store.tasks.listLabels(project.id).find((l) => l.name === owner);
+    if (!label) label = deps.store.tasks.createLabel({ projectId: project.id, name: owner, color: "gray" });
+    const created = deps.domain.createTask({
+      projectId: project.id,
+      title: `Привязать проект ${project.prefix} к Paseo-проекту`,
+      description: `Проект доски ${project.prefix} («${project.name}») не привязан к проекту Paseo, поэтому эстафета не может запускать в нём агентов. Привяжите его: Manage → Projects или \`paseo-tasks project update ${project.prefix} --link-project <prj_…>\`. До привязки его задачи эстафета не берёт.`,
+      status: "todo",
+      labelIds: [label.id],
+    });
+    const key = created.ok ? created.task.key : null;
+    const text = `${project.prefix}: проект не привязан к Paseo — эстафета его не берёт; задача владельцу ${key ?? "(не создана)"}.`;
+    state.addEvent({ chainId, taskId: created.ok ? created.task.id : null, taskKey: key, type: "note", text });
+    log(`[${chainId}] ${text}`);
   };
 
   const runOnce = (): Promise<void> => {

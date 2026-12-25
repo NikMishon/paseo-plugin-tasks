@@ -124,9 +124,11 @@ function snap(patch: Partial<ChainSnapshot> & { tasks?: TaskView[]; cfg?: RelayC
     unhandedReports: [],
     boardWorkingElsewhere: 0,
     planMtime: null,
+    inboxTriaged: new Set(),
     presets: [
-      { id: "p-dev", name: "Dev", providerId: "claude", fallbackPresetIds: ["p-dev-b"] },
-      { id: "p-dev-b", name: "Dev B", providerId: "codex", fallbackPresetIds: [] },
+      { id: "p-dev", name: "Dev", providerId: "claude", fallbackPresetIds: ["p-dev-b"], environmentKind: "new-worktree" },
+      { id: "p-dev-b", name: "Dev B", providerId: "codex", fallbackPresetIds: [], environmentKind: "new-worktree" },
+      { id: "p-folder", name: "Folder Dev", providerId: "claude", fallbackPresetIds: [], environmentKind: "project-default" },
       { id: "p-rc", name: "Review Codex", providerId: "codex", fallbackPresetIds: [] },
       { id: "p-rl", name: "Review Claude", providerId: "claude", fallbackPresetIds: [] },
       { id: "p-h", name: "Handoff", providerId: "claude", fallbackPresetIds: [] },
@@ -740,5 +742,92 @@ describe("relay: pause from the button or the CLI (owner 2026-12-26)", () => {
     const limit = decide(snap({ cfg: config({ limits: { launchesPerDay: 1 } }), tasks: [task("PLG-6")], runsToday: [run({ role: "executor", taskId: "t-PLG-9", endedAt: iso(MIN) })] }));
     expect(summaryOf(limit).blocked).toContain("launches");
     expect(summaryOf(decide(snap({ tasks: [] }))).asleep).toBe(true);
+  });
+});
+
+describe("relay: one board for every project (owner 2026-12-26)", () => {
+  const boardFile = (patch: Record<string, unknown> = {}) =>
+    parseRelayConfig(`// board\n${JSON.stringify({
+      version: 2,
+      id: "factory",
+      mode: "live",
+      projects: ["PLG", "PRO", "DST"],
+      homeTask: "PLG-1",
+      presets: {
+        executor: "Folder Dev",
+        reviewers: ["Review Codex", "Review Claude"],
+        handoff: "Handoff",
+        byProject: { DST: { executor: "Dev", executorFallback: "Dev B" }, PRO: { reviewers: ["Review Claude"] } },
+      },
+      ...patch,
+    })}`);
+
+  it("75: version 2 is one board: shared settings, presets per role, the project map derived", () => {
+    const parsed = boardFile();
+    if (parsed.status !== "ok") throw new Error(parsed.status === "invalid" ? parsed.error : "missing");
+    const chain = parsed.config.chains[0]!;
+    expect(parsed.config.chains).toHaveLength(1);
+    expect(chain).toMatchObject({ id: "factory", concurrency: 3, todoMin: 3, limits: { launchesPerDay: 40 }, handoff: { preset: "Handoff", triageBatch: 10 } });
+    expect(parsed.config.maxAgents).toBe(4);
+    expect(chain.executors.PLG).toEqual({ preset: "Folder Dev", fallbackPreset: null, reviewPresets: ["Review Codex", "Review Claude"] });
+    expect(chain.executors.DST).toEqual({ preset: "Dev", fallbackPreset: "Dev B", reviewPresets: ["Review Codex", "Review Claude"] });
+    expect(chain.executors.PRO).toEqual({ preset: "Folder Dev", fallbackPreset: null, reviewPresets: ["Review Claude"] });
+    expect(boardFile({ projects: [] }).status).toBe("invalid");
+    expect(boardFile({ presets: { executor: "Dev" } }).status).toBe("invalid");
+    // The old one-chain format is still read.
+    expect(config().chains[0]!.id).toBe("factory");
+  });
+
+  it("76: a project in a shared folder gets one executor at a time; worktree projects get several", () => {
+    const parsed = boardFile();
+    if (parsed.status !== "ok") throw new Error("config");
+    const cfg = parsed.config;
+    const tasks = [task("PLG-5"), task("PLG-6"), task("PRO-2"), task("DST-7"), task("DST-8")];
+    const many = { ...cfg, chains: [{ ...cfg.chains[0]!, concurrency: 9 }], maxAgents: 9 } as RelayConfig;
+    const launched = of(decide(snap({ cfg: many, tasks })), "launchExecutor").map((a) => a.taskId);
+    expect(launched).toEqual(["t-PLG-5", "t-PRO-2", "t-DST-7", "t-DST-8"]);
+
+    // A relay executor still at work on PLG-5 holds the PLG folder.
+    const r = run({ role: "executor", taskId: "t-PLG-5" });
+    const busy = decide(snap({ cfg: many, tasks: [task("PLG-5", { status: "in_progress" }), task("PLG-6")], openRuns: [r], live: new Map([[r.agentId!, agent(r.agentId!)]]) }));
+    expect(of(busy, "launchExecutor")).toHaveLength(0);
+    expect(of(busy, "journal").some((j) => j.text.includes("общей папке"))).toBe(true);
+
+    // So does an agent started by hand on a PLG task; one on a task in review does not.
+    const byHand = (status: TaskView["status"]) =>
+      decide(snap({ cfg: many, tasks: [task("PLG-9", { status, threads: [{ threadId: "h1", liveStatus: "running", workspaceId: null, presetName: null, attachedAt: iso(MIN) }] }), task("PLG-6")], live: new Map([["h1", agent("h1")]]) }));
+    expect(of(byHand("in_progress"), "launchExecutor")).toHaveLength(0);
+    expect(of(byHand("in_review"), "launchExecutor").map((a) => a.taskId)).toEqual(["t-PLG-6"]);
+  });
+});
+
+describe("relay: the owner's labels keep agents away (owner-zones)", () => {
+  it("77: In Review or Todo with owner or question gets no agent", () => {
+    const cfg = config();
+    const tasks = [
+      task("PLG-5", { status: "in_review", labels: ["owner"] }),
+      task("PLG-6", { status: "in_review", labels: ["question"] }),
+      task("PLG-7", { status: "todo", labels: ["owner"] }),
+      task("PLG-8", { status: "in_review" }),
+    ];
+    expect(buildQueue(snap({ cfg, tasks })).map((i) => i.task.key)).toEqual(["PLG-8"]);
+  });
+});
+
+describe("relay: the inbox project goes through the handoff (owner 2026-12-26)", () => {
+  const cfg = config({ projects: ["PLG", "UNS"], inbox: "UNS", executors: { PLG: { preset: "Dev" }, UNS: { preset: "Dev" } } });
+
+  it("79: a new inbox card wakes the handoff and waits for it; once sorted it goes to the queue", () => {
+    const card = task("UNS-3");
+    const first = decide(snap({ cfg, tasks: [card] }));
+    expect(of(first, "launchExecutor")).toHaveLength(0);
+    expect(of(first, "launchHandoff")[0]).toMatchObject({ inbox: ["t-UNS-3"] });
+
+    const h = run({ role: "handoff", taskId: "t-PLG-1", startedAt: iso(MIN), lastTurn: "completed", turns: 1, lastMessage: "Первой: нет — входящие разобраны" });
+    const closed = decide(snap({ cfg, tasks: [card], openRuns: [h], live: new Map([[h.agentId!, agent(h.agentId!, "idle")]]) }));
+    expect(of(closed, "journal").find((j) => j.onceKey === "inbox:t-UNS-3")).toMatchObject({ event: "note" });
+
+    const sorted = decide(snap({ cfg, tasks: [card], inboxTriaged: new Set(["t-UNS-3"]) }));
+    expect(of(sorted, "launchExecutor").map((a) => a.taskId)).toEqual(["t-UNS-3"]);
   });
 });

@@ -125,7 +125,7 @@ function taskView(store: TasksApiStore, task: Task, prefix: string, withComments
 }
 
 export function presetViews(store: TasksApiStore): PresetView[] {
-  return store.tasks.listPresets().map((p) => ({ id: p.id, name: p.name, providerId: p.providerId, fallbackPresetIds: p.fallbackPresetIds }));
+  return store.tasks.listPresets().map((p) => ({ id: p.id, name: p.name, providerId: p.providerId, fallbackPresetIds: p.fallbackPresetIds, environmentKind: p.environmentKind }));
 }
 
 const WORKING = new Set(["running", "initializing"]);
@@ -231,6 +231,9 @@ export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot
     unhandedReports: state.listUnhandedReports(chain.id),
     boardWorkingElsewhere,
     planMtime,
+    inboxTriaged: new Set(
+      tasks.filter((t) => chain.inbox && t.prefix.toUpperCase() === chain.inbox.toUpperCase() && state.seen(`inbox:${t.id}`)).map((t) => t.id),
+    ),
     presets: presetViews(store),
     reviewHeads,
     dryRun: chain.mode === "dry-run",

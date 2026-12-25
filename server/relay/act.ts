@@ -366,6 +366,7 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
         queue: buildQueue(snapshot).map((item) => `${item.task.key} (${item.kind === "reviewer" ? "проверка" : `группа ${item.group}`})`),
         journal: home.comments.filter((c) => c.authorName === RELAY_AUTHOR).slice(-5).map((c) => c.body.split("\n")[0]!),
         refill: action.refill ?? null,
+        inbox: (action.inbox ?? []).map((id) => snapshot.tasks.find((t) => t.id === id)).filter((t): t is NonNullable<typeof t> => Boolean(t)).map((t) => `${t.key} · ${t.title}`),
       });
       let started: { threadId: string; workspaceId: string | null };
       const homeStatus = store.tasks.getTask(home.id)?.status;
