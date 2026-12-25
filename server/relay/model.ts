@@ -111,6 +111,8 @@ export type Action =
   | { kind: "putResume"; resume: Omit<ResumeRow, "createdAt"> }
   | { kind: "ownerAcceptance"; taskId: string; reason: string }
   | { kind: "archiveAgent"; runId: string; agentId: string; workspaceId: string | null; archiveOwnWorkspace: boolean }
+  // A Done/Canceled card: its idle agents and its workspace go to the archive (local now, worktree in stage 3).
+  | { kind: "archiveCard"; taskId: string; workspaceIds: string[]; agentIds: string[] }
   | { kind: "chainState"; patch: Partial<Omit<ChainState, "chainId">> }
   // A journal line is also an event of the feed (§19c): type, task and who decided.
   | { kind: "journal"; text: string; onceKey?: string; event?: EventType; taskId?: string; actor?: string };

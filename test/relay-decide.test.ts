@@ -414,8 +414,8 @@ describe("relay: handoff", () => {
     const r = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "completed", turns: 1, lastMessage: "Смотрел план.\nПервой: нет — всё ждёт владельца" });
     const actions = decide(snap({ openRuns: [r], live: live(r) }));
     expect(of(actions, "closeRun")[0]).toMatchObject({ outcome: "choice", suggestion: "нет" });
-    // One workspace per card: the home task's workspace stays for the next handoff.
-    expect(of(actions, "archiveAgent")[0]).toMatchObject({ agentId: r.agentId, archiveOwnWorkspace: false });
+    // The handoff's service workspace is not needed after its answer.
+    expect(of(actions, "archiveAgent")[0]).toMatchObject({ agentId: r.agentId, archiveOwnWorkspace: true });
   });
 
   it("12: a valid choice goes first; an unfit one is ignored with a journal line", () => {
@@ -673,5 +673,19 @@ describe("relay: blocked tasks stay in Todo, On Hold only for people (owner's co
     const actions = decide(snap({ tasks: [t, task("PLG-6")], live: new Map([["m-1", agent("m-1")]]) }));
     expect(of(actions, "launchExecutor")).toHaveLength(0); // concurrency 1 is taken
     expect(of(actions, "journal").filter((j) => j.onceKey === "manual-blocked:t-PLG-5:m-1")).toHaveLength(1);
+  });
+});
+
+describe("relay: finished cards are archived (owner 2026-12-26)", () => {
+  const thread = (id: string, ws: string) => ({ threadId: id, liveStatus: "idle", workspaceId: ws, presetName: "Dev", attachedAt: iso(MIN) });
+  it("Done or Canceled card the relay worked on → archiveCard with its workspace and agents; untouched or open cards are left", () => {
+    const worked = run({ role: "executor", taskId: "t-PLG-5", endedAt: iso(MIN), outcome: "reported" });
+    const done = task("PLG-5", { status: "done", threads: [thread("a-1", "w-1"), thread("a-2", "w-1")] });
+    const actions = decide(snap({ tasks: [done], taskRuns: new Map([["t-PLG-5", [worked]]]) }));
+    expect(of(actions, "archiveCard")).toEqual([{ kind: "archiveCard", taskId: "t-PLG-5", workspaceIds: ["w-1"], agentIds: ["a-1", "a-2"] }]);
+    const old = task("PLG-6", { status: "done", threads: [thread("a-3", "w-3")] });
+    expect(of(decide(snap({ tasks: [old] })), "archiveCard")).toHaveLength(0);
+    const open = run({ role: "reviewer", taskId: "t-PLG-5" });
+    expect(of(decide(snap({ tasks: [done], taskRuns: new Map([["t-PLG-5", [worked]]]), openRuns: [open] })), "archiveCard")).toHaveLength(0);
   });
 });

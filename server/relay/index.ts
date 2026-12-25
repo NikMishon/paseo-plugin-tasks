@@ -74,6 +74,19 @@ export function watchDomain(domain: TasksDomain, onChange: () => void): () => vo
   };
 }
 
+// The turn-end event can come without the final text (seen live: the handoff's
+// «Первой:» line was missing). Read the tail of the agent timeline instead.
+async function fetchLastAssistantText(paseo: PaseoApi, agentId: string): Promise<string | null> {
+  try {
+    const timeline = (paseo.agents.ref(agentId) as unknown as { timeline?: { refetch?: (o: object) => Promise<{ entries?: { item?: unknown }[] }> } }).timeline;
+    if (!timeline?.refetch) return null;
+    const page = await timeline.refetch({ direction: "tail", limit: 40, projection: "projected" });
+    return lastAssistantText((page.entries ?? []).map((e) => e.item));
+  } catch {
+    return null;
+  }
+}
+
 function lastAssistantText(timeline: readonly unknown[]): string | null {
   for (let i = timeline.length - 1; i >= 0; i -= 1) {
     const item = timeline[i] as { type?: string; text?: string };
@@ -111,6 +124,12 @@ export function startRelay(server: Pick<PluginServerContext, "on">, deps: RelayD
     }
     if (!paseo) return false;
     adoptOrphanRuns(deps.store, state);
+    for (const run of state.listOpenRuns()) {
+      if (run.agentId && run.lastTurn === "completed" && !run.lastMessage) {
+        const text = await fetchLastAssistantText(paseo, run.agentId);
+        if (text) state.setLastMessage(run.agentId, text);
+      }
+    }
     const live = await loadLiveAgents(paseo);
     await confirmRunAgents(paseo, live, state.listOpenRuns().map((r) => r.agentId).filter((id): id is string => Boolean(id)));
     let changed = false;
@@ -125,7 +144,7 @@ export function startRelay(server: Pick<PluginServerContext, "on">, deps: RelayD
       const snapshot = await buildSnapshot({ store: deps.store, state, config, chain, live, now: at, gitHead: (id) => gitHeadOf(paseo!, id) });
       const actions = decide(snapshot);
       await act(actions, { store: deps.store, domain: deps.domain, paseo, state, config, chain, snapshot, now: at, runCommand: deps.runCommand, log: (m) => log(`[${chain.id}] ${m}`) });
-      if (chain.mode === "live" && actions.some((a) => a.kind !== "journal" && a.kind !== "notify" && a.kind !== "send" && a.kind !== "comment")) changed = true;
+      if (chain.mode === "live" && actions.some((a) => a.kind !== "journal" && a.kind !== "notify" && a.kind !== "send" && a.kind !== "comment" && a.kind !== "archiveCard")) changed = true;
     }
     return changed;
   };
