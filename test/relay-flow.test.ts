@@ -238,8 +238,49 @@ describe("relay flow", () => {
     await relay!.reconcileNow();
     await relay!.reconcileNow();
     expect(notices.filter((n) => n[2]!.includes("цепочка спит"))).toEqual([["notify", "PLG-1", expect.stringContaining("factory: работы нет")]]);
-    expect(relayComments(home.id).some((b) => b.startsWith("Запущен «Dev» на PLG-2"))).toBe(true);
+    expect(relayComments(home.id).some((b) => b.startsWith("Запущен «Dev» (claude) на PLG-2 — заготовка проекта PLG"))).toBe(true);
     expect(fake.created).toHaveLength(3);
+
+    // 64: every decision is a feed event.
+    const events = relay!.state.listEvents({ chainId: "factory" });
+    const types = (key: string) => events.filter((e) => e.taskKey === key).map((e) => e.type);
+    expect(types("PLG-2")).toEqual(expect.arrayContaining(["launch", "run", "verdict", "status", "archive"]));
+    expect(events.find((e) => e.type === "verdict")!.text).toBe("PLG-2: проверяющий — accepted");
+    expect(events.find((e) => e.type === "launch" && e.text.startsWith("Проверка PLG-2"))!.text).toContain("(codex, круг 1) — другой провайдер, чем у исполнителя");
+    expect(events.filter((e) => e.type === "sleep")).toHaveLength(1);
+    // Code decisions are the relay's; the handoff's choice is the handoff agent's.
+    expect(events.filter((e) => e.dryRun || e.actor !== "relay").map((e) => [e.type, e.actor])).toEqual([["choice", handoff!.agentId]]);
+    expect(relay!.state.listEvents({ project: "plg", type: "verdict" })).toHaveLength(1);
+    expect(relay!.state.listEvents({ project: "DST" })).toHaveLength(0);
+  });
+
+  it("60, 61, 63: Todo below todoMin → the handoff refills from Backlog; picks go to the feed, no second wake-up", async () => {
+    const { home, make } = board();
+    const pick = make("Important");
+    store.tasks.updateTask(pick.id, { status: "backlog" });
+    const later = make("Later");
+    store.tasks.updateTask(later.id, { status: "backlog" });
+    store.tasks.addTaskLabel(later.id, store.tasks.createLabel({ projectId: home.projectId, name: "later", color: "gray" }).id);
+    await writeConfig();
+    start();
+
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(1);
+    const handoff = fake.created[0]!;
+    expect(handoff.prompt).toContain("Пополнение: в Todo 0 из 3 (todoMin)");
+    expect(handoff.prompt).toContain("Из бэклога: <KEY> — почему");
+
+    domain.updateTask({ taskId: pick.id, status: "todo", authorName: `agent (${handoff.agentId})` });
+    await turnEnds(handoff.agentId, "Из бэклога: PLG-2 — первая в плане\nПервой: PLG-2 — первая в плане");
+    await relay!.reconcileNow(); // closes the handoff
+    await relay!.reconcileNow(); // the executor on PLG-2
+    expect(fake.created).toHaveLength(2);
+    expect(fake.created[1]!.prompt).toContain("Задача PLG-2");
+    const backlogEvents = relay!.state.listEvents({ type: "backlog" });
+    expect(backlogEvents).toEqual([expect.objectContaining({ taskKey: "PLG-2", text: "Из бэклога: PLG-2 — первая в плане.", actor: handoff.agentId })]);
+    // Only a `later` task is left in Backlog: nobody is woken for a refill.
+    await relay!.reconcileNow();
+    expect(fake.created).toHaveLength(2);
   });
 
   it("28: «вернуть» → the next executor continues in the same workspace", async () => {
@@ -303,6 +344,10 @@ describe("relay flow", () => {
     const lines = relayComments(home.id).filter((b) => b.includes("запустить исполнителя «Dev» на PLG-2"));
     expect(lines).toEqual(["[dry-run] было бы: запустить исполнителя «Dev» на PLG-2 (queue)"]);
     expect(notices).toHaveLength(0);
+    // 64: the feed has it once, as a launch flagged dry-run.
+    expect(relay!.state.listEvents({ type: "launch" })).toEqual([
+      expect.objectContaining({ dryRun: true, taskKey: "PLG-2", text: "было бы: запустить исполнителя «Dev» на PLG-2 (queue)" }),
+    ]);
   });
 
   it("26b: without review presets In Review goes to the owner with approve; «да» closes it", async () => {

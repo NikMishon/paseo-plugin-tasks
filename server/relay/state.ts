@@ -52,7 +52,41 @@ export interface ChainState {
   firstTaskId: string | null;
   planMtimeSeen: number | null;
   lastJournal: string | null;
+  // Todo/Backlog fingerprint the last handoff saw, so a refill wakes it once (§19b).
+  refillSeen: string | null;
 }
+
+// Event feed (§19c): every decision of the relay is one row.
+export type EventType =
+  | "launch"
+  | "run"
+  | "verdict"
+  | "status"
+  | "backlog"
+  | "choice"
+  | "notify"
+  | "comment"
+  | "send"
+  | "owner"
+  | "archive"
+  | "pause"
+  | "sleep"
+  | "error"
+  | "note";
+
+export interface RelayEvent {
+  id: number;
+  at: string;
+  chainId: string;
+  taskId: string | null;
+  taskKey: string | null;
+  type: EventType;
+  text: string;
+  actor: string;
+  dryRun: boolean;
+}
+
+export const RELAY_ACTOR = "relay";
 
 export interface ResumeRow {
   taskId: string;
@@ -153,7 +187,8 @@ export function initRelaySchema(db: PluginDatabase): void {
       asleep_since TEXT,
       first_task_id TEXT,
       plan_mtime_seen REAL,
-      last_journal TEXT
+      last_journal TEXT,
+      refill_seen TEXT
     );
     CREATE TABLE IF NOT EXISTS relay_once (
       key TEXT PRIMARY KEY,
@@ -167,7 +202,23 @@ export function initRelaySchema(db: PluginDatabase): void {
       note TEXT,
       created_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS relay_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      at TEXT NOT NULL,
+      chain_id TEXT NOT NULL,
+      task_id TEXT,
+      task_key TEXT,
+      type TEXT NOT NULL,
+      text TEXT NOT NULL,
+      actor TEXT NOT NULL,
+      dry_run INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX IF NOT EXISTS relay_events_at ON relay_events (at);
+    CREATE INDEX IF NOT EXISTS relay_events_chain ON relay_events (chain_id, at);
   `);
+  // Columns added after a table was first created (own tables only, never upstream ones).
+  const columns = db.prepare<[], { name: string }>("PRAGMA table_info(relay_chain_state)").all().map((c) => c.name);
+  if (!columns.includes("refill_seen")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN refill_seen TEXT");
 }
 
 export type NewRun = Pick<RelayRun, "chainId" | "role" | "taskId"> &
@@ -283,7 +334,7 @@ export function createRelayState(db: PluginDatabase) {
   function getChainState(chainId: string): ChainState {
     db.prepare("INSERT OR IGNORE INTO relay_chain_state (chain_id) VALUES (?)").run(chainId);
     const row = db
-      .prepare<[string], { chain_id: string; asleep_since: string | null; first_task_id: string | null; plan_mtime_seen: number | null; last_journal: string | null }>(
+      .prepare<[string], { chain_id: string; asleep_since: string | null; first_task_id: string | null; plan_mtime_seen: number | null; last_journal: string | null; refill_seen: string | null }>(
         "SELECT * FROM relay_chain_state WHERE chain_id = ?",
       )
       .get(chainId)!;
@@ -293,6 +344,7 @@ export function createRelayState(db: PluginDatabase) {
       firstTaskId: row.first_task_id,
       planMtimeSeen: row.plan_mtime_seen,
       lastJournal: row.last_journal,
+      refillSeen: row.refill_seen,
     };
   }
 
@@ -303,6 +355,7 @@ export function createRelayState(db: PluginDatabase) {
       firstTaskId: "first_task_id",
       planMtimeSeen: "plan_mtime_seen",
       lastJournal: "last_journal",
+      refillSeen: "refill_seen",
     };
     for (const [key, value] of Object.entries(patch) as [keyof typeof columns, string | number | null][]) {
       db.prepare(`UPDATE relay_chain_state SET ${columns[key]} = ? WHERE chain_id = ?`).run(value, chainId);
@@ -317,6 +370,35 @@ export function createRelayState(db: PluginDatabase) {
 
   function seen(key: string): boolean {
     return Boolean(db.prepare<[string], { key: string }>("SELECT key FROM relay_once WHERE key = ?").get(key));
+  }
+
+  function addEvent(event: Omit<RelayEvent, "id" | "at" | "actor" | "dryRun"> & { at?: string; actor?: string; dryRun?: boolean }): void {
+    db.prepare("INSERT INTO relay_events (at, chain_id, task_id, task_key, type, text, actor, dry_run) VALUES (?, ?, ?, ?, ?, ?, ?, ?)").run(
+      event.at ?? nowIso(),
+      event.chainId,
+      event.taskId,
+      event.taskKey,
+      event.type,
+      event.text,
+      event.actor ?? RELAY_ACTOR,
+      event.dryRun ? 1 : 0,
+    );
+  }
+
+  // Newest first. `project` matches the task key prefix ("PLG" → PLG-12).
+  function listEvents(filter: { since?: string; chainId?: string; project?: string; type?: EventType; limit?: number } = {}): RelayEvent[] {
+    const where: string[] = [];
+    const args: (string | number)[] = [];
+    if (filter.since) (where.push("at >= ?"), args.push(filter.since));
+    if (filter.chainId) (where.push("chain_id = ?"), args.push(filter.chainId));
+    if (filter.project) (where.push("upper(task_key) LIKE ?"), args.push(`${filter.project.toUpperCase()}-%`));
+    if (filter.type) (where.push("type = ?"), args.push(filter.type));
+    args.push(filter.limit ?? 200);
+    type Row = { id: number; at: string; chain_id: string; task_id: string | null; task_key: string | null; type: EventType; text: string; actor: string; dry_run: number };
+    return db
+      .prepare<(string | number)[], Row>(`SELECT * FROM relay_events ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY at DESC, id DESC LIMIT ?`)
+      .all(...args)
+      .map((row) => ({ id: row.id, at: row.at, chainId: row.chain_id, taskId: row.task_id, taskKey: row.task_key, type: row.type, text: row.text, actor: row.actor, dryRun: row.dry_run === 1 }));
   }
 
   function putResume(row: Omit<ResumeRow, "createdAt"> & { createdAt?: string }): void {
@@ -365,6 +447,8 @@ export function createRelayState(db: PluginDatabase) {
     updateChainState,
     once,
     seen,
+    addEvent,
+    listEvents,
     putResume,
     listResumes,
     takeResume,

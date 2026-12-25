@@ -1,7 +1,7 @@
 // Facts the pure decider works with, and the actions it returns.
 import type { TaskPriority, TaskStatus } from "../../shared/constants";
 import type { ChainConfig, LabelKey, RelayConfig } from "./config";
-import type { ChainState, RelayRun, ResumeRow, RunOutcome } from "./state";
+import type { ChainState, EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
 export interface CommentView {
   id: string;
@@ -87,12 +87,23 @@ export type Action =
       presetName: string;
       attempt: number;
       reason: "queue" | "retry" | "resume";
+      why?: string;
       retryError?: string | null;
       resume?: ResumeRow | null;
       urgent: boolean;
     }
-  | { kind: "launchReviewer"; taskId: string; presetName: string; attempt: number; round: number; executorWorkspaceId: string | null; reportCommentId: string | null }
-  | { kind: "launchHandoff"; presetName: string; attempt: number; reportRunIds: string[]; planMtime: number | null; retryOfRunId?: string }
+  | { kind: "launchReviewer"; taskId: string; presetName: string; why?: string; attempt: number; round: number; executorWorkspaceId: string | null; reportCommentId: string | null }
+  | {
+      kind: "launchHandoff";
+      presetName: string;
+      why?: string;
+      attempt: number;
+      reportRunIds: string[];
+      planMtime: number | null;
+      retryOfRunId?: string;
+      // Todo below todoMin: the handoff refills from Backlog (§19b).
+      refill?: { todo: number; min: number } | null;
+    }
   | { kind: "send"; agentId: string; text: string; onceKey: string; nudgeTaskId?: string; nudgeRunId?: string; nudgeTurns?: number }
   | { kind: "notify"; taskKey: string; message: string; onceKey: string }
   | { kind: "comment"; taskId: string; body: string; onceKey?: string }
@@ -101,4 +112,5 @@ export type Action =
   | { kind: "ownerAcceptance"; taskId: string; reason: string }
   | { kind: "archiveAgent"; runId: string; agentId: string; workspaceId: string | null; archiveOwnWorkspace: boolean }
   | { kind: "chainState"; patch: Partial<Omit<ChainState, "chainId">> }
-  | { kind: "journal"; text: string; onceKey?: string };
+  // A journal line is also an event of the feed (§19c): type, task and who decided.
+  | { kind: "journal"; text: string; onceKey?: string; event?: EventType; taskId?: string; actor?: string };

@@ -23,6 +23,8 @@ const chainSchema = z.object({
   mode: z.enum(["live", "dry-run"]).default("dry-run"),
   paused: z.boolean().default(false),
   concurrency: z.number().int().min(0).default(1),
+  // Fewer ready Todo tasks than this → the handoff refills from Backlog (§19b).
+  todoMin: z.number().int().min(0).default(3),
   projects: z.array(z.string().min(1)).min(1),
   homeTask: z.string().min(1),
   planFile: z.string().nullable().default(null),
@@ -53,7 +55,7 @@ const DEFAULT_SKILLS = {
   lead: "epic-lead",
 };
 
-export const LABEL_KEYS = ["question", "urgent", "approve", "owner", "rework", "rethink", "waiting", "ask-lead", "bug", "task", "epic"] as const;
+export const LABEL_KEYS = ["question", "urgent", "approve", "owner", "rework", "rethink", "waiting", "ask-lead", "bug", "task", "epic", "later"] as const;
 export type LabelKey = (typeof LABEL_KEYS)[number];
 
 const relaySchema = z.object({

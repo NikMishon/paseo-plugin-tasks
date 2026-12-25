@@ -1,10 +1,13 @@
 // Pure decider (design/README.md §7, §13, §14, §20). Every reconcile starts
 // from facts; events only wake it up. Nothing here talks to Paseo or SQLite.
 import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/constants";
+import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, type LabelKey } from "./config";
 import type { Action, ChainSnapshot, CommentView, TaskView } from "./model";
-import { isOwnerYes, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
-import type { RelayRun, ResumeRow, RunOutcome } from "./state";
+import { isOwnerYes, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
+import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
+
+export { nextReviewPreset, pickReviewPreset } from "./choose";
 import { dayKey, inWorkHours } from "./time";
 
 const WORKING = new Set(["running", "initializing"]);
@@ -57,15 +60,16 @@ export function decide(s: ChainSnapshot): Action[] {
   const today = dayKey(now, tz);
   const label = (key: LabelKey) => labelName(config, key);
   const has = (task: TaskView, key: LabelKey) => task.labels.includes(label(key));
-  const journal = (text: string, onceKey?: string) => actions.push({ kind: "journal", text, onceKey });
+  const journal = (text: string, onceKey?: string, event?: EventType, taskId?: string, actor?: string) =>
+    actions.push({ kind: "journal", text, onceKey, event, taskId, actor });
 
   if (!chain.enabled) return actions;
   if (chain.paused) {
-    journal(`Пауза вручную (paused в relay.json).`, `paused:${chain.id}:${today}`);
+    journal(`Пауза вручную (paused в relay.json).`, `paused:${chain.id}:${today}`, "pause");
     return actions;
   }
   if (!s.home) {
-    journal(`Задача-дом ${chain.homeTask} не найдена: цепочка не работает.`, `nohome:${chain.id}:${today}`);
+    journal(`Задача-дом ${chain.homeTask} не найдена: цепочка не работает.`, `nohome:${chain.id}:${today}`, "error");
     return actions;
   }
   const home = s.home;
@@ -100,13 +104,11 @@ export function decide(s: ChainSnapshot): Action[] {
     if (run.agentId) actions.push({ kind: "archiveAgent", runId: run.id, agentId: run.agentId, workspaceId: run.workspaceId, archiveOwnWorkspace: ownWorkspace });
   };
   const presetFor = (name: string) => s.presets.find((p) => p.name === name) ?? null;
-  // Retry preset: the chain's fallbackPreset, else the preset's own first quota fallback, else the same one.
-  const retryPresetName = (preset: string, fallback: string | null): string => {
-    if (fallback) return fallback;
-    const own = presetFor(preset)?.fallbackPresetIds[0];
-    return (own && s.presets.find((p) => p.id === own)?.name) || preset;
+  // Every launch takes its preset from the one choice point (§19a).
+  const choose = (request: PresetRequest) => {
+    const choice = choosePreset(request, { chain, presets: s.presets });
+    return typeof choice === "string" ? null : choice;
   };
-  const executorConfig = (task: TaskView) => chain.executors[task.prefix] ?? null;
   const executorWorkspace = (taskId: string): string | null => {
     const fromRuns = allRuns(taskId).filter((r) => r.role === "executor" && r.workspaceId).at(-1)?.workspaceId;
     if (fromRuns) return fromRuns;
@@ -163,12 +165,12 @@ export function decide(s: ChainSnapshot): Action[] {
       const error = run.lastError ?? "ошибка хода";
       if (run.attempt < 2) {
         close(run, "failed", { detail: error });
-        const cfg = executorConfig(task);
-        if (cfg && launchesLeft > 0) {
+        const choice = choose({ role: "executor", prefix: task.prefix, attempt: 2, previous: run.presetName });
+        if (choice && launchesLeft > 0) {
           launchesLeft -= 1;
           chainWorking += 1;
           busy.add(task.id);
-          actions.push({ kind: "launchExecutor", taskId: task.id, presetName: retryPresetName(cfg.preset, cfg.fallbackPreset), attempt: 2, reason: "retry", retryError: error, urgent: has(task, "urgent") });
+          actions.push({ kind: "launchExecutor", taskId: task.id, presetName: choice.presetName, why: choice.why, attempt: 2, reason: "retry", retryError: error, urgent: has(task, "urgent") });
         }
         return;
       }
@@ -256,13 +258,12 @@ export function decide(s: ChainSnapshot): Action[] {
     const fail = (why: string) => {
       close(run, "failed", { detail: why });
       if (agent) archive(run, false);
-      const cfg = executorConfig(task);
-      const next = cfg ? nextReviewPreset(cfg.reviewPresets, run.presetName) : null;
-      if (run.attempt < 2 && next && launchesLeft > 0) {
+      const next = run.attempt < 2 ? choose({ role: "reviewer", prefix: task.prefix, attempt: 2, previous: run.presetName }) : null;
+      if (next && launchesLeft > 0) {
         launchesLeft -= 1;
         chainWorking += 1;
         busy.add(task.id);
-        actions.push({ kind: "launchReviewer", taskId: task.id, presetName: next, attempt: 2, round: reviewRound(task.id), executorWorkspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id) });
+        actions.push({ kind: "launchReviewer", taskId: task.id, presetName: next.presetName, why: next.why, attempt: 2, round: reviewRound(task.id), executorWorkspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id) });
         return;
       }
       actions.push({ kind: "ownerAcceptance", taskId: task.id, reason: `агентская проверка не удалась (${why})` });
@@ -296,8 +297,9 @@ export function decide(s: ChainSnapshot): Action[] {
     const choice = parseFirstChoice(run.lastMessage ?? "") ?? (lastOwn ? parseFirstChoice(lastOwn.body) : null);
     const turnDone = !agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0);
     if (choice && turnDone && run.lastTurn !== "failed") {
+      handoffDone(run, lastOwn);
       if (choice.key === null) {
-        journal(`Передающий: первой нет${choice.why ? ` — ${choice.why}` : ""}.`);
+        journal(`Передающий: первой нет${choice.why ? ` — ${choice.why}` : ""}.`, undefined, "choice", undefined, run.agentId ?? undefined);
         actions.push({ kind: "chainState", patch: { firstTaskId: null } });
       } else {
         const task = byKey.get(choice.key);
@@ -313,10 +315,10 @@ export function decide(s: ChainSnapshot): Action[] {
                   ? "на задаче уже работает агент"
                   : null;
         if (problem) {
-          journal(`Передающий выбрал ${choice.key}, выбор не подходит: ${problem}. Очередь идёт по коду.`);
+          journal(`Передающий выбрал ${choice.key}, выбор не подходит: ${problem}. Очередь идёт по коду.`, undefined, "choice", task?.id, run.agentId ?? undefined);
           actions.push({ kind: "chainState", patch: { firstTaskId: null } });
         } else {
-          journal(`Передающий: первой ${choice.key}${choice.why ? ` — ${choice.why}` : ""}.`);
+          journal(`Передающий: первой ${choice.key}${choice.why ? ` — ${choice.why}` : ""}.`, undefined, "choice", task!.id, run.agentId ?? undefined);
           actions.push({ kind: "chainState", patch: { firstTaskId: task!.id } });
         }
       }
@@ -327,13 +329,15 @@ export function decide(s: ChainSnapshot): Action[] {
     const fail = (why: string) => {
       close(run, "failed", { detail: why });
       if (agent) archive(run, true);
-      if (run.attempt < 2 && launchesLeft > 0) {
+      const next = run.attempt < 2 ? choose({ role: "handoff", attempt: 2, previous: run.presetName }) : null;
+      if (next && launchesLeft > 0) {
         launchesLeft -= 1;
         handoffOpen = true;
-        actions.push({ kind: "launchHandoff", presetName: retryPresetName(chain.handoff.preset, chain.handoff.fallbackPreset), attempt: 2, reportRunIds: [], planMtime: s.planMtime, retryOfRunId: run.id });
+        actions.push({ kind: "launchHandoff", presetName: next.presetName, why: next.why, attempt: 2, reportRunIds: [], planMtime: s.planMtime, retryOfRunId: run.id, refill: refillAsk() });
         return;
       }
-      journal(`Передающий не справился: ${why}. Очередь идёт по коду.`);
+      handoffDone(run, null);
+      journal(`Передающий не справился: ${why}. Очередь идёт по коду.`, undefined, "error");
       notify(home.key, `передающий упал дважды (${why}).`, `notify:handoff-failed:${run.id}`);
     };
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
@@ -343,6 +347,7 @@ export function decide(s: ChainSnapshot): Action[] {
       return fail(`молчит дольше ${chain.handoffTimeoutMinutes} мин`);
     }
     if (turnDone && run.lastTurn === "completed") {
+      handoffDone(run, lastOwn);
       close(run, "none");
       journal("Передающий закончил без строки «Первой:». Очередь идёт по коду.");
       if (chain.archiveHandoffAgents) archive(run, true);
@@ -352,6 +357,30 @@ export function decide(s: ChainSnapshot): Action[] {
   };
 
   const reviewRound = (taskId: string) => allRuns(taskId).filter((r) => r.role === "reviewer" && r.outcome === "returned").length + 1;
+
+  // ── Refill from Backlog (§19b) ───────────────────────────────────────
+  const inChain = (task: TaskView) => chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase());
+  const readyTodo = tasks.filter((t) => inChain(t) && t.status === "todo" && !has(t, "question") && !has(t, "epic")).length;
+  const backlog = tasks.filter((t) => inChain(t) && t.status === "backlog" && !has(t, "later"));
+  const refillWanted = chain.todoMin > 0 && readyTodo < chain.todoMin && backlog.length > 0;
+  const refillFingerprint = `${chain.todoMin}|${readyTodo}|${backlog.map((t) => t.id).sort().join(",")}`;
+  let refillSeen = s.state.refillSeen;
+  const refillAsk = () => (refillWanted ? { todo: readyTodo, min: chain.todoMin } : null);
+  // A handoff ended: what it saw is now the refill baseline; its Backlog picks go to the feed.
+  function handoffDone(run: RelayRun, lastOwn: CommentView | undefined | null) {
+    if (refillSeen !== refillFingerprint) {
+      refillSeen = refillFingerprint;
+      actions.push({ kind: "chainState", patch: { refillSeen: refillFingerprint } });
+    }
+    const picks = [...parseBacklogPicks(run.lastMessage ?? ""), ...(lastOwn ? parseBacklogPicks(lastOwn.body) : [])];
+    const seenKeys = new Set<string>();
+    for (const pick of picks) {
+      if (seenKeys.has(pick.key)) continue;
+      seenKeys.add(pick.key);
+      const picked = byKey.get(pick.key);
+      journal(`Из бэклога: ${pick.key}${pick.why ? ` — ${pick.why}` : ""}.`, `backlog:${run.id}:${pick.key}`, "backlog", picked?.id, run.agentId ?? undefined);
+    }
+  }
 
   for (const run of s.openRuns) {
     if (run.role === "executor") onExecutor(run);
@@ -409,7 +438,8 @@ export function decide(s: ChainSnapshot): Action[] {
   // ── Handoff ──────────────────────────────────────────────────────────
   const hours = inWorkHours(now, chain.workHours);
   const planChanged = chain.planFile !== null && s.planMtime !== null && s.planMtime !== s.state.planMtimeSeen;
-  const handoffNeeded = s.unhandedReports.length > 0 || planChanged;
+  const refillNeeded = refillWanted && refillSeen !== refillFingerprint;
+  const handoffNeeded = s.unhandedReports.length > 0 || planChanged || refillNeeded;
   const blocked = new Set<"hours" | "launches" | "maxAgents">();
   let launched = 0;
   if (handoffNeeded && !handoffOpen) {
@@ -420,7 +450,16 @@ export function decide(s: ChainSnapshot): Action[] {
       launchesLeft -= 1;
       launched += 1;
       handoffOpen = true;
-      actions.push({ kind: "launchHandoff", presetName: chain.handoff.preset, attempt: 1, reportRunIds: s.unhandedReports.map((r) => r.id), planMtime: s.planMtime });
+      const choice = choose({ role: "handoff", attempt: 1 })!;
+      actions.push({
+        kind: "launchHandoff",
+        presetName: choice.presetName,
+        why: choice.why,
+        attempt: 1,
+        reportRunIds: s.unhandedReports.map((r) => r.id),
+        planMtime: s.planMtime,
+        refill: refillAsk(),
+      });
     }
   }
 
@@ -444,24 +483,28 @@ export function decide(s: ChainSnapshot): Action[] {
       blocked.add("maxAgents");
       continue;
     }
-    const cfg = executorConfig(item.task);
-    if (!cfg) {
-      journal(`${item.task.key}: нет заготовки исполнителя для проекта ${item.task.prefix}.`, `nopreset:${item.task.id}:${today}`);
+    const choice = choosePreset(
+      item.kind === "reviewer"
+        ? { role: "reviewer", prefix: item.task.prefix, attempt: 1, avoidProvider: executorProviderFor(item.task) }
+        : { role: "executor", prefix: item.task.prefix, attempt: 1 },
+      { chain, presets: s.presets },
+    );
+    if (choice === "no-project") {
+      journal(`${item.task.key}: нет заготовки исполнителя для проекта ${item.task.prefix}.`, `nopreset:${item.task.id}:${today}`, "error", item.task.id);
+      continue;
+    }
+    if (choice === "no-reviewer") {
+      actions.push({ kind: "ownerAcceptance", taskId: item.task.id, reason: "у проекта нет заготовки проверяющего" });
       continue;
     }
     if (item.kind === "reviewer") {
-      if (cfg.reviewPresets.length === 0) {
-        actions.push({ kind: "ownerAcceptance", taskId: item.task.id, reason: "у проекта нет заготовки проверяющего" });
-        continue;
-      }
-      const executorProvider = executorProviderFor(item.task);
-      const presetName = pickReviewPreset(cfg.reviewPresets, executorProvider, presetFor);
-      actions.push({ kind: "launchReviewer", taskId: item.task.id, presetName, attempt: 1, round: reviewRound(item.task.id), executorWorkspaceId: executorWorkspace(item.task.id), reportCommentId: executorReport(item.task.id) });
+      actions.push({ kind: "launchReviewer", taskId: item.task.id, presetName: choice.presetName, why: choice.why, attempt: 1, round: reviewRound(item.task.id), executorWorkspaceId: executorWorkspace(item.task.id), reportCommentId: executorReport(item.task.id) });
     } else {
       actions.push({
         kind: "launchExecutor",
         taskId: item.task.id,
-        presetName: cfg.preset,
+        presetName: choice.presetName,
+        why: choice.why,
         attempt: 1,
         reason: item.resume ? "resume" : "queue",
         resume: item.resume,
@@ -483,13 +526,13 @@ export function decide(s: ChainSnapshot): Action[] {
   }
 
   // ── Pause notices and sleep ──────────────────────────────────────────
-  if (blocked.has("hours")) journal("Пауза: нерабочие часы.", `pause:hours:${chain.id}:${today}`);
+  if (blocked.has("hours")) journal("Пауза: нерабочие часы.", `pause:hours:${chain.id}:${today}`, "pause");
   if (blocked.has("launches")) {
-    journal(`Пауза: лимит запусков ${chain.limits.launchesPerDay} в сутки исчерпан.`, `pause:launches:${chain.id}:${today}`);
+    journal(`Пауза: лимит запусков ${chain.limits.launchesPerDay} в сутки исчерпан.`, `pause:launches:${chain.id}:${today}`, "pause");
     notify(home.key, `лимит запусков ${chain.limits.launchesPerDay} на сегодня исчерпан, цепочка на паузе до завтра.`, `notify:pause:launches:${chain.id}:${today}`);
   }
   if (blocked.has("maxAgents")) {
-    journal(`Пауза: на доске уже ${config.maxAgents} агентов (maxAgents).`, `pause:max:${chain.id}:${today}`);
+    journal(`Пауза: на доске уже ${config.maxAgents} агентов (maxAgents).`, `pause:max:${chain.id}:${today}`, "pause");
   }
   const openLeft = s.openRuns.some((r) => !closed.has(r.id));
   // Sleep only in a quiet pass: a run closed or a status set now may bring work on the next one.
@@ -497,11 +540,11 @@ export function decide(s: ChainSnapshot): Action[] {
   if (idle && !s.state.asleepSince) {
     const at = new Date(now).toISOString();
     actions.push({ kind: "chainState", patch: { asleepSince: at } });
-    journal("Сон: работы нет.");
+    journal("Сон: работы нет.", undefined, "sleep");
     notify(home.key, "работы нет, цепочка спит. Новая задача в Todo или ответ в задаче-доме её разбудит.", `notify:sleep:${chain.id}:${at}`);
   } else if (!idle && s.state.asleepSince && (launched > 0 || queue.length > 0 || handoffNeeded)) {
     actions.push({ kind: "chainState", patch: { asleepSince: null } });
-    journal("Цепочка проснулась: есть работа.");
+    journal("Цепочка проснулась: есть работа.", undefined, "sleep");
   }
   return actions;
 }
@@ -551,26 +594,4 @@ export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<st
     if (a.task.position !== b.task.position) return a.task.position - b.task.position;
     return a.task.createdAt.localeCompare(b.task.createdAt);
   });
-}
-
-export function nextReviewPreset(list: readonly string[], current: string | null): string | null {
-  if (list.length === 0) return null;
-  const index = current ? list.indexOf(current) : -1;
-  return list[(index + 1) % list.length] ?? null;
-}
-
-// First review preset whose provider differs from the executor's: Codex checks Claude and back.
-export function pickReviewPreset(
-  list: readonly string[],
-  executorProvider: string | null,
-  presetFor: (name: string) => { providerId: string } | null,
-): string {
-  if (executorProvider) {
-    const other = list.find((name) => {
-      const preset = presetFor(name);
-      return preset && preset.providerId.toLowerCase() !== executorProvider.toLowerCase().split("/")[0];
-    });
-    if (other) return other;
-  }
-  return list[0]!;
 }

@@ -2,9 +2,10 @@
 // Numbers in test names are the rows of §20.
 import { describe, expect, it } from "vitest";
 import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig } from "../server/relay/config";
+import { choosePreset } from "../server/relay/choose";
 import { buildQueue, decide, pickReviewPreset } from "../server/relay/decide";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
-import { isOwnerYes, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
+import { isOwnerYes, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
 import type { RelayRun, ResumeRow } from "../server/relay/state";
 import { dayKey, inWorkHours } from "../server/relay/time";
 
@@ -113,7 +114,7 @@ function snap(patch: Partial<ChainSnapshot> & { tasks?: TaskView[]; cfg?: RelayC
     now: NOW,
     config: cfg,
     chain: cfg.chains[0] as ChainConfig,
-    state: { chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null },
+    state: { chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null },
     home: h,
     live: new Map(),
     openRuns: [],
@@ -215,7 +216,7 @@ describe("relay: executor runs", () => {
     const asleep = decide(snap({ tasks: [t] }));
     expect(of(asleep, "chainState")[0]!.patch.asleepSince).toBeTruthy();
     expect(of(asleep, "notify")).toHaveLength(1);
-    const again = decide(snap({ tasks: [t], state: { chainId: "factory", asleepSince: iso(MIN), firstTaskId: null, planMtimeSeen: null, lastJournal: null } }));
+    const again = decide(snap({ tasks: [t], state: { chainId: "factory", asleepSince: iso(MIN), firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null } }));
     expect(of(again, "notify")).toHaveLength(0);
   });
 
@@ -282,7 +283,7 @@ describe("relay: executor runs", () => {
 
 describe("relay: queue, limits and sleep", () => {
   it("7: a sleeping chain wakes when work appears", () => {
-    const asleep = { chainId: "factory", asleepSince: iso(60 * MIN), firstTaskId: null, planMtimeSeen: null, lastJournal: null };
+    const asleep = { chainId: "factory", asleepSince: iso(60 * MIN), firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: null };
     const actions = decide(snap({ tasks: [task("PLG-5")], state: asleep }));
     expect(of(actions, "launchExecutor")).toHaveLength(1);
     expect(of(actions, "chainState").some((a) => a.patch.asleepSince === null)).toBe(true);
@@ -356,7 +357,7 @@ describe("relay: queue, limits and sleep", () => {
         task("PLG-9", { labels: ["epic"] }),
       ],
       resumes: [resume],
-      state: { chainId: "factory", asleepSince: null, firstTaskId: "t-PLG-7", planMtimeSeen: null, lastJournal: null },
+      state: { chainId: "factory", asleepSince: null, firstTaskId: "t-PLG-7", planMtimeSeen: null, lastJournal: null, refillSeen: null },
     });
     expect(buildQueue(s).map((i) => `${i.task.key}:${i.kind}`)).toEqual([
       "PLG-6:executor",
@@ -527,5 +528,75 @@ describe("relay: review in In Review (§14)", () => {
   it("the review is not repeated once a reviewer ran after the move to In Review", () => {
     const old = run({ role: "reviewer", taskId: "t-PLG-5", startedAt: iso(20 * MIN), endedAt: iso(15 * MIN), outcome: "failed" });
     expect(buildQueue(snap({ tasks: [inReview()], taskRuns: new Map([["t-PLG-5", [old]]]) }))).toHaveLength(0);
+  });
+});
+
+describe("relay: one preset choice point, Todo refill, feed events (§19a–§19c)", () => {
+  const ctx = () => {
+    const s = snap();
+    return { chain: s.chain, presets: s.presets };
+  };
+
+  it("59: every launch takes its preset from choosePreset, with the reason", () => {
+    expect(choosePreset({ role: "executor", prefix: "PLG", attempt: 1 }, ctx())).toMatchObject({ presetName: "Dev", providerId: "claude", why: "заготовка проекта PLG" });
+    expect(choosePreset({ role: "executor", prefix: "PLG", attempt: 2, previous: "Dev" }, ctx())).toMatchObject({ presetName: "Dev B" });
+    expect(choosePreset({ role: "executor", prefix: "DST", attempt: 1 }, ctx())).toBe("no-project");
+    expect(choosePreset({ role: "reviewer", prefix: "PLG", attempt: 1, avoidProvider: "codex/gpt-6" }, ctx())).toMatchObject({ presetName: "Review Claude", why: expect.stringContaining("другой провайдер") });
+    expect(choosePreset({ role: "reviewer", prefix: "PLG", attempt: 2, previous: "Review Codex" }, ctx())).toMatchObject({ presetName: "Review Claude" });
+    expect(choosePreset({ role: "handoff", attempt: 1 }, ctx())).toMatchObject({ presetName: "Handoff" });
+    expect(choosePreset({ role: "handoff", attempt: 2 }, ctx())).toMatchObject({ presetName: "Handoff B" });
+    // No configured fallback: the preset's own first quota fallback, else the same one.
+    const own = config({ executors: { PLG: { preset: "Dev" } }, handoff: { preset: "Handoff" } }).chains[0]!;
+    expect(choosePreset({ role: "executor", prefix: "PLG", attempt: 2 }, { chain: own, presets: ctx().presets })).toMatchObject({ presetName: "Dev B" });
+    expect(choosePreset({ role: "handoff", attempt: 2 }, { chain: own, presets: ctx().presets })).toMatchObject({ presetName: "Handoff" });
+    expect(choosePreset({ role: "reviewer", prefix: "PLG", attempt: 1 }, { chain: own, presets: ctx().presets })).toBe("no-reviewer");
+
+    const launch = of(decide(snap({ tasks: [task("PLG-5")] })), "launchExecutor")[0]!;
+    expect(launch).toMatchObject({ presetName: "Dev", why: "заготовка проекта PLG" });
+  });
+
+  const backlogBoard = () => [task("PLG-5"), task("PLG-6", { status: "backlog" }), task("PLG-7", { status: "backlog", labels: ["later"] })];
+
+  it("60: Todo below todoMin with Backlog work → the handoff is woken with the count", () => {
+    const actions = decide(snap({ tasks: backlogBoard() }));
+    const handoff = of(actions, "launchHandoff")[0]!;
+    expect(handoff.refill).toEqual({ todo: 1, min: 3 });
+    expect(of(actions, "launchExecutor")).toHaveLength(0); // the handoff's pass comes first
+    // Enough in Todo, or todoMin 0 → no refill.
+    expect(of(decide(snap({ tasks: [...backlogBoard(), task("PLG-8"), task("PLG-9")] })), "launchHandoff")).toHaveLength(0);
+    expect(of(decide(snap({ tasks: backlogBoard(), cfg: config({ todoMin: 0 }) })), "launchHandoff")).toHaveLength(0);
+  });
+
+  it("61: once a handoff saw this Todo/Backlog, it is not woken again until something changes", () => {
+    const tasks = backlogBoard();
+    const handoffRun = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "completed", lastMessage: "Из бэклога: PLG-6 — нужна по плану\nПервой: нет" });
+    const closing = decide(snap({ tasks, openRuns: [handoffRun] }));
+    const seen = of(closing, "chainState").find((a) => "refillSeen" in a.patch)!.patch.refillSeen!;
+    expect(seen).toBeTruthy();
+    expect(of(closing, "launchHandoff")).toHaveLength(0);
+    const state = { chainId: "factory", asleepSince: null, firstTaskId: null, planMtimeSeen: null, lastJournal: null, refillSeen: seen };
+    const quiet = decide(snap({ tasks, state }));
+    expect(of(quiet, "launchHandoff")).toHaveLength(0);
+    expect(of(quiet, "launchExecutor")).toHaveLength(1);
+    // A new Backlog task changes the fingerprint → woken again.
+    expect(of(decide(snap({ tasks: [...tasks, task("PLG-10", { status: "backlog" })], state })), "launchHandoff")).toHaveLength(1);
+    // So does a different todoMin.
+    expect(of(decide(snap({ tasks, state, cfg: config({ todoMin: 2 }) })), "launchHandoff")).toHaveLength(1);
+  });
+
+  it("62: only `later` tasks in Backlog → no refill, the chain may sleep", () => {
+    const actions = decide(snap({ tasks: [task("PLG-7", { status: "backlog", labels: ["later"] })] }));
+    expect(of(actions, "launchHandoff")).toHaveLength(0);
+    expect(of(actions, "chainState").some((a) => a.patch.asleepSince)).toBe(true);
+  });
+
+  it("63: «Из бэклога: KEY — почему» lines become backlog events, once per key", () => {
+    expect(parseBacklogPicks("Разобрал.\n- Из бэклога: plg-6 — нужна по плану\n**Из беклога:** PLG-8 — снялась причина\nПервой: PLG-6")).toEqual([
+      { key: "PLG-6", why: "нужна по плану" },
+      { key: "PLG-8", why: "снялась причина" },
+    ]);
+    const handoffRun = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "completed", lastMessage: "Из бэклога: PLG-6 — нужна по плану\nИз бэклога: PLG-6 — повтор\nПервой: нет" });
+    const journals = of(decide(snap({ tasks: backlogBoard(), openRuns: [handoffRun] })), "journal").filter((j) => j.event === "backlog");
+    expect(journals).toEqual([expect.objectContaining({ text: "Из бэклога: PLG-6 — нужна по плану.", taskId: "t-PLG-6", actor: handoffRun.agentId })]);
   });
 });

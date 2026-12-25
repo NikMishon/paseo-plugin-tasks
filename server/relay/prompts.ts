@@ -39,6 +39,17 @@ export function parseFirstChoice(text: string): KeyChoice | null {
   return choice(lastMatch(text, new RegExp(String.raw`^первой\s*:\s*(${KEY}|нет)${END}(.*)$`, "i")));
 }
 
+// «Из бэклога: PLG-7 — почему», one line per task the handoff moved to Todo (§19b).
+export function parseBacklogPicks(text: string): { key: string; why: string }[] {
+  const pattern = new RegExp(String.raw`^[-•*\d.)\s]*из\s+б[эе]клога\s*:\s*(${KEY})${END}(.*)$`, "i");
+  const out: { key: string; why: string }[] = [];
+  for (const line of lines(text)) {
+    const picked = choice(line.match(pattern));
+    if (picked?.key) out.push({ key: picked.key, why: picked.why });
+  }
+  return out;
+}
+
 export type Verdict = "accepted" | "returned" | "owner";
 
 // «Вердикт: принято» / «Вердикт: вернуть» / «Вердикт: приёмка владельца — почему»
@@ -119,6 +130,8 @@ export interface HandoffPromptInput {
   reports: readonly { key: string; outcome: string; body: string }[];
   queue: readonly string[];
   journal: readonly string[];
+  // Todo below todoMin (§19b): how many are there and how many are wanted.
+  refill?: { todo: number; min: number } | null;
 }
 
 export function handoffInstructions(input: HandoffPromptInput): string {
@@ -133,7 +146,10 @@ export function handoffInstructions(input: HandoffPromptInput): string {
       ? `Отчёты закончивших исполнителей:\n${input.reports.map((r) => `### ${r.key} (${r.outcome})\n${r.body}`).join("\n\n")}`
       : "Отчётов закончивших исполнителей нет.",
     section("Последние записи журнала", input.journal),
-    "Код читает последнюю строку твоего ответа: `Первой: <KEY> — почему` или `Первой: нет`.",
+    ...(input.refill
+      ? [`Пополнение: в Todo ${input.refill.todo} из ${input.refill.min} (todoMin). Перенеси из Backlog самые важные по плану и приоритетам, задачи с меткой later не трогай.`]
+      : []),
+    "Код читает из ответа строки `Из бэклога: <KEY> — почему` (по одной на задачу, которую ты перенёс в Todo) и последнюю строку: `Первой: <KEY> — почему` или `Первой: нет`.",
   ].join("\n\n");
 }
 

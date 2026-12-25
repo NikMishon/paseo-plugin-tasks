@@ -17,8 +17,11 @@ Paseo plugin tracks that branch.
 
 The relay (design: `design/README.md`) lives in its own files: `server/relay/*`, tests in
 `test/relay-*.test.ts`. It is off unless `$PASEO_HOME/plugin-data/tasks/relay.json` exists.
-Its tables (`relay_runs`, `relay_chain_state`, `relay_once`, `relay_resume`) are created with
-`CREATE TABLE IF NOT EXISTS` by `server/relay/state.ts`, outside `MIGRATIONS` and `FORK_COLUMNS`.
+Its tables (`relay_runs`, `relay_chain_state`, `relay_once`, `relay_resume`, and the event feed
+`relay_events`) are created with `CREATE TABLE IF NOT EXISTS` by `server/relay/state.ts`, outside
+`MIGRATIONS` and `FORK_COLUMNS`; a column added later to an own table gets its own `ALTER TABLE`
+there. Every relay launch takes its preset from `server/relay/choose.ts` (`choosePreset`), the
+one place to change when presets become per role with provider by quota (design §19a).
 It watches task changes by wrapping methods of the `domain` object at start-up
 (`watchDomain`), so `server/domain.ts` is not edited.
 

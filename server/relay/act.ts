@@ -8,7 +8,7 @@ import type { Preset, Task } from "../types";
 import { labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./config";
 import type { Action, ChainSnapshot } from "./model";
 import { executorInstructions, handoffInstructions, reviewerInstructions } from "./prompts";
-import type { RelayState } from "./state";
+import { RELAY_ACTOR, type EventType, type RelayState } from "./state";
 import { buildQueue } from "./decide";
 import { dayKey } from "./time";
 
@@ -168,50 +168,116 @@ function describe(action: Action, snapshot: ChainSnapshot): string {
   }
 }
 
+export interface EventMeta {
+  type?: EventType;
+  taskId?: string | null;
+  actor?: string | null;
+}
+
+export type Journal = (text: string, key?: string, meta?: EventMeta) => void;
+
+// Feed type and task of an action the code carried out (§19c). Journal lines carry their own.
+function eventOf(action: Action, state: RelayState): { type: EventType; taskId: string | null } | null {
+  switch (action.kind) {
+    case "closeRun": {
+      const run = state.getRun(action.runId);
+      const verdict = run?.role === "reviewer" && ["accepted", "returned", "owner"].includes(action.outcome);
+      return { type: verdict ? "verdict" : "run", taskId: run?.taskId ?? null };
+    }
+    case "setStatus":
+      return { type: "status", taskId: action.taskId };
+    case "comment":
+      return { type: "comment", taskId: action.taskId };
+    case "ownerAcceptance":
+      return { type: "owner", taskId: action.taskId };
+    case "notify":
+      return { type: "notify", taskId: null };
+    case "send":
+      return { type: "send", taskId: action.nudgeTaskId ?? (action.nudgeRunId ? state.getRun(action.nudgeRunId)?.taskId ?? null : null) };
+    case "archiveAgent":
+      return { type: "archive", taskId: state.getRun(action.runId)?.taskId ?? null };
+    case "launchExecutor":
+    case "launchReviewer":
+      return { type: "launch", taskId: action.taskId };
+    case "launchHandoff":
+      return { type: "launch", taskId: null };
+    default:
+      return null;
+  }
+}
+
+function eventText(action: Action, snapshot: ChainSnapshot, state: RelayState): string {
+  if (action.kind === "closeRun") {
+    const run = state.getRun(action.runId);
+    const role = run?.role === "reviewer" ? "проверяющий" : run?.role === "handoff" ? "передающий" : "исполнитель";
+    const key = run ? snapshot.tasks.find((t) => t.id === run.taskId)?.key ?? run.taskId : action.runId;
+    return `${key}: ${role} — ${action.outcome}${action.detail ? ` (${action.detail})` : ""}${action.suggestion ? `, предлагает ${action.suggestion}` : ""}`;
+  }
+  return describe(action, snapshot);
+}
+
 export async function act(actions: readonly Action[], ctx: ActContext): Promise<void> {
   const { store, state, chain, snapshot } = ctx;
   const tz = chain.workHours?.timezone ?? "UTC";
   const today = dayKey(ctx.now, tz);
   const home = snapshot.home;
   const log = ctx.log ?? ((message: string) => console.info(`Tasks relay [${chain.id}]: ${message}`));
+  const keyOf = (taskId: string | null | undefined) =>
+    taskId ? snapshot.tasks.find((t) => t.id === taskId)?.key ?? store.tasks.getTask(taskId)?.key ?? null : null;
+  const record = (type: EventType, text: string, taskId: string | null | undefined, actor?: string | null, taskKey?: string | null) =>
+    state.addEvent({ chainId: chain.id, taskId: taskId ?? null, taskKey: taskKey ?? keyOf(taskId), type, text, actor: actor ?? RELAY_ACTOR, dryRun: snapshot.dryRun });
 
-  const writeJournal = (text: string) => {
+  // A journal line is an event; until the feed screen exists it is also a system comment in the home task.
+  const writeJournal = (text: string, meta: EventMeta = {}) => {
     log(text);
+    record(meta.type ?? "note", text, meta.taskId, meta.actor);
     if (!home) return;
     const body = snapshot.dryRun ? `[dry-run] ${text}` : text;
     store.tasks.createComment({ taskId: home.id, kind: "system", authorName: RELAY_AUTHOR, presetName: null, threadId: null, body });
     state.updateChainState(chain.id, { lastJournal: body });
   };
-  const journalOnce = (text: string, key?: string) => {
+  const journalOnce: Journal = (text, key, meta) => {
     if (key && !state.once(key)) return;
-    writeJournal(text);
+    writeJournal(text, meta);
   };
 
   for (const action of actions) {
     try {
       if (action.kind === "journal") {
-        journalOnce(action.text, action.onceKey);
+        journalOnce(action.text, action.onceKey, { type: action.event, taskId: action.taskId, actor: action.actor });
         continue;
       }
       if (snapshot.dryRun) {
         // Bookkeeping that only mirrors facts is kept; everything else is only described.
         if (action.kind === "closeRun" || action.kind === "chainState") {
-          if (action.kind === "closeRun") state.closeRun(action.runId, action.outcome, action);
-          else state.updateChainState(chain.id, action.patch);
+          if (action.kind === "closeRun") {
+            state.closeRun(action.runId, action.outcome, action);
+            const event = eventOf(action, state)!;
+            record(event.type, eventText(action, snapshot, state), event.taskId);
+          } else state.updateChainState(chain.id, action.patch);
           continue;
         }
         const text = `было бы: ${describe(action, snapshot)}`;
-        journalOnce(text, `dry:${chain.id}:${today}:${text}`);
+        const event = eventOf(action, state);
+        journalOnce(text, `dry:${chain.id}:${today}:${text}`, { type: event?.type ?? "note", taskId: event?.taskId });
         continue;
       }
-      await perform(action, ctx, journalOnce);
+      const done = await perform(action, ctx, journalOnce);
+      // Launches write their own event (with the preset actually used); the rest is recorded here.
+      const event = done === false || action.kind.startsWith("launch") ? null : eventOf(action, state);
+      if (event) record(event.type, eventText(action, snapshot, state), event.taskId, null, action.kind === "notify" ? action.taskKey : undefined);
     } catch (error) {
-      journalOnce(`Ошибка: ${describe(action, snapshot)} — ${(error as Error).message}`, `error:${chain.id}:${today}:${action.kind}:${(error as Error).message}`);
+      const event = eventOf(action, state);
+      journalOnce(`Ошибка: ${describe(action, snapshot)} — ${(error as Error).message}`, `error:${chain.id}:${today}:${action.kind}:${(error as Error).message}`, {
+        type: "error",
+        taskId: event?.taskId,
+      });
     }
   }
 }
 
-async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActContext, journal: (text: string, key?: string) => void): Promise<void> {
+// Returns false when the action turned out to be a no-op (already done once, task gone).
+async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActContext, journal: Journal): Promise<boolean | void> {
   const { store, domain, paseo, state, config, chain, snapshot } = ctx;
   const task = (id: string) => store.tasks.getTask(id);
   const presetByName = (name: string) => store.tasks.listPresets().find((p) => p.name === name);
@@ -228,34 +294,35 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
       state.putResume(action.resume);
       return;
     case "comment":
-      if (action.onceKey && !state.once(action.onceKey)) return;
+      if (action.onceKey && !state.once(action.onceKey)) return false;
       store.tasks.createComment({ taskId: action.taskId, kind: "system", authorName: RELAY_AUTHOR, presetName: null, threadId: null, body: action.body });
       return;
     case "send": {
-      if (!state.once(action.onceKey)) return;
+      if (!state.once(action.onceKey)) return false;
       await paseo.agents.ref(action.agentId).send(action.text);
       if (action.nudgeTaskId) store.tasks.setTaskNudgedAt(action.nudgeTaskId, new Date(ctx.now).toISOString());
       if (action.nudgeRunId) state.setNudgeTurns(action.nudgeRunId, action.nudgeTurns ?? 0);
       return;
     }
     case "notify": {
-      if (!state.once(action.onceKey)) return;
+      if (!state.once(action.onceKey)) return false;
       if (!config.notifyCommand) {
-        journal(`Уведомление (нет notifyCommand): ${action.message}`);
-        return;
+        journal(`Уведомление (нет notifyCommand): ${action.message}`, undefined, { type: "notify" });
+        return false;
       }
       const [command, ...args] = config.notifyCommand.map((part) => part.replaceAll("{taskKey}", action.taskKey).replaceAll("{message}", action.message));
       try {
         if (ctx.runCommand) await ctx.runCommand(command!, args);
         else await runFile(command!, args);
       } catch (error) {
-        journal(`Уведомление не ушло (${action.taskKey}): ${(error as Error).message}`, `notify-failed:${chain.id}:${today}:${action.taskKey}`);
+        journal(`Уведомление не ушло (${action.taskKey}): ${(error as Error).message}`, `notify-failed:${chain.id}:${today}:${action.taskKey}`, { type: "error" });
+        return false;
       }
       return;
     }
     case "setStatus": {
       const current = task(action.taskId);
-      if (!current) return;
+      if (!current) return false;
       const labels = ensureLabels(store, current.projectId, config, [...(action.addLabels ?? []), ...(action.removeLabels ?? [])]);
       const ids = new Set(store.tasks.listTaskLabels(current.id).map((l) => l.labelId));
       for (const key of action.addLabels ?? []) ids.add(labels.get(key)!);
@@ -273,7 +340,7 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
     }
     case "ownerAcceptance": {
       const current = task(action.taskId);
-      if (!current) return;
+      if (!current) return false;
       const run = state.insertRun({ chainId: chain.id, role: "reviewer", taskId: current.id, reason: "owner" });
       state.closeRun(run.id, "owner", { detail: action.reason });
       await perform({ kind: "setStatus", taskId: current.id, addLabels: ["approve"] }, ctx, journal);
@@ -307,7 +374,7 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
       if (resume) state.takeResume(current.id);
       const used = startedPreset(store, current.id, started.threadId) ?? preset;
       state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });
-      journal(`Запущен «${used.name}» на ${current.key}${action.reason === "retry" ? " (повтор)" : action.reason === "resume" ? " (продолжение)" : ""}${action.urgent ? ", срочно" : ""}.`);
+      journal(`Запущен «${used.name}» (${used.providerId}) на ${current.key}${action.reason === "retry" ? " (повтор)" : action.reason === "resume" ? " (продолжение)" : ""}${action.urgent ? ", срочно" : ""}${whyText(action.why, used, preset)}.`, undefined, { type: "launch", taskId: current.id });
       return;
     }
     case "launchReviewer": {
@@ -337,7 +404,7 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
       }
       const used = startedPreset(store, current.id, started.threadId) ?? preset;
       state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });
-      journal(`Проверка ${current.key}: запущен «${used.name}» (круг ${action.round}).`);
+      journal(`Проверка ${current.key}: запущен «${used.name}» (${used.providerId}, круг ${action.round})${whyText(action.why, used, preset)}.`, undefined, { type: "launch", taskId: current.id });
       return;
     }
     case "launchHandoff": {
@@ -366,6 +433,7 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
         reports,
         queue: buildQueue(snapshot).map((item) => `${item.task.key} (${item.kind === "reviewer" ? "проверка" : `группа ${item.group}`})`),
         journal: home.comments.filter((c) => c.authorName === RELAY_AUTHOR).slice(-5).map((c) => c.body.split("\n")[0]!),
+        refill: action.refill ?? null,
       });
       let started: { threadId: string; workspaceId: string | null };
       try {
@@ -376,7 +444,11 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
       }
       const used = startedPreset(store, home.id, started.threadId) ?? preset;
       state.setRunAgent(run.id, { agentId: started.threadId, workspaceId: started.workspaceId, provider: used.providerId, presetName: used.name });
-      journal(`Запущен передающий «${used.name}»${reports.length > 0 ? `, отчёты: ${reports.map((r) => r.key).join(", ")}` : ""}.`);
+      journal(
+        `Запущен передающий «${used.name}» (${used.providerId})${reports.length > 0 ? `, отчёты: ${reports.map((r) => r.key).join(", ")}` : ""}${action.refill ? `, пополнить Todo: ${action.refill.todo} из ${action.refill.min}` : ""}${whyText(action.why, used, preset)}.`,
+        undefined,
+        { type: "launch", taskId: home.id },
+      );
       return;
     }
     case "archiveAgent": {
@@ -388,14 +460,20 @@ async function perform(action: Exclude<Action, { kind: "journal" }>, ctx: ActCon
       const ws = await workspaceDirectory(paseo, action.workspaceId);
       if (!ws || ws.archived) return;
       if (!ws.kind || !LOCAL_WORKSPACE_KINDS.has(ws.kind)) {
-        journal(`Рабочее место ${action.workspaceId} (${ws.kind ?? "?"}) не архивировано: worktree архивируется после проверки ветки (этап 3).`, `ws-skip:${action.workspaceId}`);
+        journal(`Рабочее место ${action.workspaceId} (${ws.kind ?? "?"}) не архивировано: worktree архивируется после проверки ветки (этап 3).`, `ws-skip:${action.workspaceId}`, { type: "archive" });
         return;
       }
       const result = await paseo.workspaces.archive(action.workspaceId);
-      if (result.error) journal(`Рабочее место ${action.workspaceId} не архивировано: ${result.error}`, `ws-error:${action.workspaceId}`);
+      if (result.error) journal(`Рабочее место ${action.workspaceId} не архивировано: ${result.error}`, `ws-error:${action.workspaceId}`, { type: "archive" });
       return;
     }
   }
+}
+
+// Why this preset (choosePreset) and, when delegate swapped it by quota, that too.
+function whyText(why: string | undefined, used: Preset, asked: Preset): string {
+  const parts = [why, used.id !== asked.id ? `вместо «${asked.name}» по квоте` : null].filter(Boolean);
+  return parts.length > 0 ? ` — ${parts.join("; ")}` : "";
 }
 
 function startedPreset(store: TasksApiStore, taskId: string, threadId: string): Preset | undefined {
