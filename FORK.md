@@ -13,6 +13,25 @@ Paseo plugin tracks that branch.
   `--quota-source`, Manage → Presets).
 - Permission modes for custom providers come from the provider's own mode list.
 
+## Relay (PLG-2, branch `feat/relay`)
+
+The relay (design: `design/README.md`) lives in its own files: `server/relay/*`, tests in
+`test/relay-*.test.ts`. It is off unless `$PASEO_HOME/plugin-data/tasks/relay.json` exists.
+Its tables (`relay_runs`, `relay_chain_state`, `relay_once`, `relay_resume`) are created with
+`CREATE TABLE IF NOT EXISTS` by `server/relay/state.ts`, outside `MIGRATIONS` and `FORK_COLUMNS`.
+It watches task changes by wrapping methods of the `domain` object at start-up
+(`watchDomain`), so `server/domain.ts` is not edited.
+
+**Merge points in upstream files** (keep them when merging upstream):
+
+- `index.server.ts`: `import { startRelay } from "./server/relay";`, the `startRelay(...)` call
+  right before the bridge starts, and `relay.stop();` in the cleanup. Each line is marked
+  `// fork: relay (FORK.md)`.
+
+`server/relay/act.ts` `startInWorkspace` mirrors the agent-creation part of `domain.delegate`
+(seed prompt, permission mode, task thread) to start an agent in an existing workspace. When
+upstream changes `delegate`, check that copy too.
+
 ## Schema rule
 
 Never add fork columns to `MIGRATIONS` in `server/schema.ts`: its versions are positions in

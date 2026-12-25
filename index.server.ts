@@ -69,6 +69,7 @@ import {
   seedDemoData,
   sweepStoppedTasks,
 } from "./server/domain";
+import { startRelay } from "./server/relay"; // fork: relay (FORK.md)
 
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(tasksSettings);
@@ -102,6 +103,8 @@ export default function contribute(server: PluginServerContext) {
     }
     await bridgeConnecting;
   };
+
+  const relay = startRelay(server, { store, domain, getPaseo: () => latestPaseo, ensurePaseo: ensureBridgePaseo }); // fork: relay (FORK.md)
 
   let bridge: TasksBridgeHandle | null = null;
   const nodeCommand = resolveNodeCommand();
@@ -445,6 +448,7 @@ export default function contribute(server: PluginServerContext) {
 
   return async () => {
     clearInterval(stoppedSweep);
+    relay.stop(); // fork: relay (FORK.md)
     const activeBridge = bridge ?? (await bridgeReady);
     await activeBridge?.close();
     await bridgeConnecting?.catch(() => {});

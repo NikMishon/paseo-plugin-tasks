@@ -1,0 +1,576 @@
+// Pure decider (design/README.md §7, §13, §14, §20). Every reconcile starts
+// from facts; events only wake it up. Nothing here talks to Paseo or SQLite.
+import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/constants";
+import { labelName, type LabelKey } from "./config";
+import type { Action, ChainSnapshot, CommentView, TaskView } from "./model";
+import { isOwnerYes, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
+import type { RelayRun, ResumeRow, RunOutcome } from "./state";
+import { dayKey, inWorkHours } from "./time";
+
+const WORKING = new Set(["running", "initializing"]);
+const MINUTE = 60_000;
+
+export interface QueueItem {
+  task: TaskView;
+  kind: "executor" | "reviewer";
+  group: 1 | 2 | 3 | 4;
+  resume: ResumeRow | null;
+}
+
+const STATUS_BY_LABEL = new Map<string, TaskStatus>(
+  (Object.entries(STATUS_LABELS) as [TaskStatus, string][]).map(([status, label]) => [label, status]),
+);
+
+// "Status changed to In Review by agent (id)" → { status, author, at }
+export function lastStatusChange(task: TaskView, status?: TaskStatus): { status: TaskStatus; author: string; at: string } | null {
+  for (let i = task.comments.length - 1; i >= 0; i -= 1) {
+    const comment = task.comments[i]!;
+    if (comment.kind !== "system") continue;
+    const match = /^Status changed to (.+?)(?: by (.+?))?(?: · .*)?$/.exec(comment.body.split("\n")[0]!);
+    if (!match) continue;
+    const changed = STATUS_BY_LABEL.get(match[1]!.trim());
+    if (!changed) continue;
+    if (status && changed !== status) continue;
+    return { status: changed, author: match[2] ?? "", at: comment.createdAt };
+  }
+  return null;
+}
+
+export function inReviewSince(task: TaskView): string {
+  return lastStatusChange(task, "in_review")?.at ?? task.createdAt;
+}
+
+function ownComments(task: TaskView | null | undefined, run: RelayRun): CommentView[] {
+  if (!task || !run.agentId) return [];
+  return task.comments.filter((c) => c.kind === "agent" && c.threadId === run.agentId && c.createdAt >= run.startedAt);
+}
+
+const priorityRank = (priority: string) => {
+  const index = (TASK_PRIORITIES as readonly string[]).indexOf(priority);
+  return index < 0 ? TASK_PRIORITIES.length : index;
+};
+
+export function decide(s: ChainSnapshot): Action[] {
+  const { chain, config, now } = s;
+  const actions: Action[] = [];
+  const tz = chain.workHours?.timezone ?? "UTC";
+  const today = dayKey(now, tz);
+  const label = (key: LabelKey) => labelName(config, key);
+  const has = (task: TaskView, key: LabelKey) => task.labels.includes(label(key));
+  const journal = (text: string, onceKey?: string) => actions.push({ kind: "journal", text, onceKey });
+
+  if (!chain.enabled) return actions;
+  if (chain.paused) {
+    journal(`Пауза вручную (paused в relay.json).`, `paused:${chain.id}:${today}`);
+    return actions;
+  }
+  if (!s.home) {
+    journal(`Задача-дом ${chain.homeTask} не найдена: цепочка не работает.`, `nohome:${chain.id}:${today}`);
+    return actions;
+  }
+  const home = s.home;
+
+  const tasks = s.tasks.filter((t) => t.id !== home.id);
+  const byId = new Map(s.tasks.map((t) => [t.id, t]));
+  const byKey = new Map(s.tasks.map((t) => [t.key.toUpperCase(), t]));
+  const closed = new Set<string>();
+  const touched = new Set<string>();
+  const busy = new Set<string>();
+  let chainWorking = 0;
+  let handoffOpen = false;
+  let launchesLeft = chain.limits.launchesPerDay - s.runsToday.length;
+  const allRuns = (taskId: string) => {
+    const known = s.taskRuns.get(taskId) ?? [];
+    const open = s.openRuns.filter((r) => r.taskId === taskId && !known.some((k) => k.id === r.id));
+    return [...known, ...open];
+  };
+
+  const close = (run: RelayRun, outcome: RunOutcome, extra: { detail?: string; reportCommentId?: string | null; suggestion?: string | null } = {}) => {
+    closed.add(run.id);
+    touched.add(run.taskId);
+    actions.push({ kind: "closeRun", runId: run.id, outcome, ...extra });
+  };
+  const notify = (taskKey: string, message: string, onceKey: string) =>
+    actions.push({ kind: "notify", taskKey, message: `${chain.id}: ${message}`, onceKey });
+  const setStatus = (task: TaskView, patch: { status?: TaskStatus; add?: LabelKey[]; remove?: LabelKey[] }) => {
+    touched.add(task.id);
+    actions.push({ kind: "setStatus", taskId: task.id, status: patch.status, addLabels: patch.add, removeLabels: patch.remove });
+  };
+  const archive = (run: RelayRun, ownWorkspace: boolean) => {
+    if (run.agentId) actions.push({ kind: "archiveAgent", runId: run.id, agentId: run.agentId, workspaceId: run.workspaceId, archiveOwnWorkspace: ownWorkspace });
+  };
+  const presetFor = (name: string) => s.presets.find((p) => p.name === name) ?? null;
+  // Retry preset: the chain's fallbackPreset, else the preset's own first quota fallback, else the same one.
+  const retryPresetName = (preset: string, fallback: string | null): string => {
+    if (fallback) return fallback;
+    const own = presetFor(preset)?.fallbackPresetIds[0];
+    return (own && s.presets.find((p) => p.id === own)?.name) || preset;
+  };
+  const executorConfig = (task: TaskView) => chain.executors[task.prefix] ?? null;
+  const executorWorkspace = (taskId: string): string | null => {
+    const fromRuns = allRuns(taskId).filter((r) => r.role === "executor" && r.workspaceId).at(-1)?.workspaceId;
+    if (fromRuns) return fromRuns;
+    const reviewerAgents = new Set(allRuns(taskId).filter((r) => r.role === "reviewer").map((r) => r.agentId));
+    const task = byId.get(taskId);
+    return task?.threads.filter((t) => t.workspaceId && !reviewerAgents.has(t.threadId)).at(-1)?.workspaceId ?? null;
+  };
+  const executorReport = (taskId: string): string | null =>
+    allRuns(taskId).filter((r) => r.role === "executor" && r.reportCommentId).at(-1)?.reportCommentId ?? null;
+
+  const reportFields = (run: RelayRun, task: TaskView | undefined) => {
+    const last = ownComments(task, run).at(-1);
+    const suggestion = last ? parseSuggestion(last.body) : null;
+    return {
+      reportCommentId: last?.id ?? null,
+      suggestion: suggestion ? `${suggestion.key ?? "нет"}${suggestion.why ? ` — ${suggestion.why}` : ""}` : null,
+    };
+  };
+
+  // ── Executor runs ────────────────────────────────────────────────────
+  const onExecutor = (run: RelayRun) => {
+    const task = byId.get(run.taskId);
+    if (!task) return close(run, "canceled", { detail: "задача удалена" });
+    const agent = run.agentId ? s.live.get(run.agentId) : undefined;
+    const report = () => reportFields(run, task);
+    switch (task.status) {
+      case "done": {
+        const change = lastStatusChange(task, "done");
+        if (run.agentId && change?.author.includes(run.agentId)) {
+          // In Progress and In Review are different agents: Done is the reviewer's.
+          setStatus(task, { status: "in_review" });
+          actions.push({
+            kind: "comment",
+            taskId: task.id,
+            onceKey: `done-by-executor:${run.id}`,
+            body: "Эстафета: Done ставит проверяющий. Задача возвращена в In Review, проверка запустится сама.",
+          });
+        }
+        return close(run, "reported", report());
+      }
+      case "in_review":
+        return close(run, "reported", report());
+      case "canceled":
+        return close(run, "canceled", { detail: "задачу отменили" });
+      case "on_hold":
+        return close(run, has(task, "question") ? "question" : "waiting", report());
+      case "backlog":
+      case "todo":
+        return close(run, "canceled", { detail: `задачу вернули в ${STATUS_LABELS[task.status]}` });
+    }
+    // In Progress.
+    if (run.lastTurn === "canceled") return close(run, "canceled", { detail: "ход остановлен владельцем" });
+    if (run.lastTurn === "failed" || agent?.status === "error") {
+      const error = run.lastError ?? "ошибка хода";
+      if (run.attempt < 2) {
+        close(run, "failed", { detail: error });
+        const cfg = executorConfig(task);
+        if (cfg && launchesLeft > 0) {
+          launchesLeft -= 1;
+          chainWorking += 1;
+          busy.add(task.id);
+          actions.push({ kind: "launchExecutor", taskId: task.id, presetName: retryPresetName(cfg.preset, cfg.fallbackPreset), attempt: 2, reason: "retry", retryError: error, urgent: has(task, "urgent") });
+        }
+        return;
+      }
+      close(run, "failed", { detail: error });
+      actions.push({ kind: "comment", taskId: task.id, onceKey: `two-failures:${run.id}`, body: `Эстафета: две попытки упали. Последняя ошибка: ${error}` });
+      return;
+    }
+    if (task.stopped) {
+      close(run, "stuck", report());
+      actions.push({ kind: "comment", taskId: task.id, onceKey: `stuck:${run.id}`, body: "Эстафета: исполнитель застрял (толчок не помог), место освобождено." });
+      notify(task.key, `${task.key} застряла: исполнитель молчит после толчка.`, `notify:stuck:${run.id}`);
+      return;
+    }
+    if (!agent) {
+      close(run, "silent", { ...report(), detail: "сессия закрыта без отчёта" });
+      actions.push({ kind: "comment", taskId: task.id, onceKey: `silent:${run.id}`, body: "Эстафета: сессия исполнителя закрыта без отчёта и статуса." });
+      return;
+    }
+    holdSlot(run, task);
+    notifyPermissions(task, agent.pendingPermissionIds);
+    if (WORKING.has(agent.status) || agent.pendingPermissionIds.length > 0) return;
+    if (run.lastTurn === "completed" && run.lastTurnAt && now - Date.parse(run.lastTurnAt) >= chain.reportGraceMinutes * MINUTE) {
+      actions.push({ kind: "send", agentId: agent.id, text: REPORT_REQUEST, onceKey: `report-request:${run.id}`, nudgeTaskId: task.id });
+    }
+  };
+
+  const holdSlot = (run: RelayRun, task: TaskView) => {
+    busy.add(task.id);
+    if (run.role !== "handoff") chainWorking += 1;
+  };
+
+  const notifyPermissions = (task: TaskView, ids: readonly string[]) => {
+    for (const id of ids) notify(task.key, `${task.key}: агент ждёт разрешения.`, `notify:permission:${id}`);
+  };
+
+  // ── Reviewer runs ────────────────────────────────────────────────────
+  const onReviewer = (run: RelayRun) => {
+    const task = byId.get(run.taskId);
+    if (!task) return close(run, "canceled", { detail: "задача удалена" });
+    const agent = run.agentId ? s.live.get(run.agentId) : undefined;
+    const lastOwn = ownComments(task, run).at(-1);
+    const verdict = (lastOwn ? parseVerdict(lastOwn.body) : null) ?? parseVerdict(run.lastMessage ?? "");
+    if (verdict) {
+      const headNow = s.reviewHeads.get(run.id) ?? null;
+      if (run.headBefore && headNow && headNow !== run.headBefore) {
+        close(run, "owner", { detail: "проверяющий менял код", reportCommentId: lastOwn?.id ?? null });
+        setStatus(task, { add: ["approve"] });
+        actions.push({ kind: "comment", taskId: task.id, onceKey: `head-changed:${run.id}`, body: "Эстафета: проверяющий менял код (HEAD ветки изменился), вердикт не принят. Задача — на приёмку владельцу." });
+        notify(task.key, `${task.key}: проверяющий менял код, нужна ваша приёмка.`, `notify:owner:${run.id}`);
+      } else if (verdict.verdict === "accepted") {
+        close(run, "accepted", { reportCommentId: lastOwn?.id ?? null });
+        setStatus(task, { status: "done", remove: ["rework"] });
+      } else if (verdict.verdict === "owner") {
+        close(run, "owner", { detail: verdict.why, reportCommentId: lastOwn?.id ?? null });
+        setStatus(task, { add: ["approve"] });
+        notify(task.key, `${task.key} ждёт вашей приёмки${verdict.why ? `: ${verdict.why}` : ""}.`, `notify:owner:${run.id}`);
+      } else {
+        const returns = allRuns(task.id).filter((r) => r.role === "reviewer" && r.outcome === "returned").length + 1;
+        close(run, "returned", { reportCommentId: lastOwn?.id ?? null, detail: `возврат ${returns}` });
+        if (returns > chain.limits.maxReworks) {
+          setStatus(task, { status: "on_hold", add: ["question"], remove: ["rework"] });
+          const history = allRuns(task.id)
+            .filter((r) => r.role === "reviewer" && (r.outcome === "returned" || r.id === run.id) && (r.reportCommentId || r.id === run.id))
+            .map((r, index) => `${index + 1}) комментарий ${r.id === run.id ? lastOwn?.id ?? "—" : r.reportCommentId}`);
+          actions.push({
+            kind: "comment",
+            taskId: task.id,
+            onceKey: `rework-limit:${run.id}`,
+            body: `Эстафета: проверяющий вернул задачу ${returns}-й раз, а возвратов не больше ${chain.limits.maxReworks}. Третий круг не запускаю — решение за владельцем.\n\nЗамечания по кругам:\n${history.join("\n")}`,
+          });
+          notify(task.key, `${task.key}: ${returns} возврата проверяющего, нужно ваше решение.`, `notify:rework-limit:${run.id}`);
+        } else {
+          setStatus(task, { status: "todo", add: ["rework"] });
+          actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "rework", workspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id), note: lastOwn?.id ?? null } });
+        }
+      }
+      archive(run, false);
+      return;
+    }
+    if (task.status !== "in_review") {
+      close(run, "canceled", { detail: `задачу перенесли в ${STATUS_LABELS[task.status]}` });
+      archive(run, false);
+      return;
+    }
+    const fail = (why: string) => {
+      close(run, "failed", { detail: why });
+      if (agent) archive(run, false);
+      const cfg = executorConfig(task);
+      const next = cfg ? nextReviewPreset(cfg.reviewPresets, run.presetName) : null;
+      if (run.attempt < 2 && next && launchesLeft > 0) {
+        launchesLeft -= 1;
+        chainWorking += 1;
+        busy.add(task.id);
+        actions.push({ kind: "launchReviewer", taskId: task.id, presetName: next, attempt: 2, round: reviewRound(task.id), executorWorkspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id) });
+        return;
+      }
+      actions.push({ kind: "ownerAcceptance", taskId: task.id, reason: `агентская проверка не удалась (${why})` });
+    };
+    if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
+    if (!agent) return fail("сессия проверяющего закрыта без вердикта");
+    holdSlot(run, task);
+    notifyPermissions(task, agent.pendingPermissionIds);
+    if (WORKING.has(agent.status) || agent.pendingPermissionIds.length > 0) return;
+    if (run.lastTurn === "completed") {
+      if (run.nudgeTurns === null) {
+        actions.push({ kind: "send", agentId: agent.id, text: VERDICT_REQUEST, onceKey: `verdict-request:${run.id}`, nudgeRunId: run.id, nudgeTurns: run.turns });
+      } else if (run.turns > run.nudgeTurns) {
+        chainWorking -= 1;
+        busy.delete(task.id);
+        fail("нет вердикта после напоминания");
+      }
+      return;
+    }
+    if (now - Date.parse(run.startedAt) > chain.handoffTimeoutMinutes * MINUTE) {
+      chainWorking -= 1;
+      busy.delete(task.id);
+      fail("проверяющий не начал работу");
+    }
+  };
+
+  // ── Handoff runs ─────────────────────────────────────────────────────
+  const onHandoff = (run: RelayRun) => {
+    const agent = run.agentId ? s.live.get(run.agentId) : undefined;
+    const lastOwn = ownComments(home, run).at(-1);
+    const choice = parseFirstChoice(run.lastMessage ?? "") ?? (lastOwn ? parseFirstChoice(lastOwn.body) : null);
+    const turnDone = !agent || (!WORKING.has(agent.status) && agent.pendingPermissionIds.length === 0);
+    if (choice && turnDone && run.lastTurn !== "failed") {
+      if (choice.key === null) {
+        journal(`Передающий: первой нет${choice.why ? ` — ${choice.why}` : ""}.`);
+        actions.push({ kind: "chainState", patch: { firstTaskId: null } });
+      } else {
+        const task = byKey.get(choice.key);
+        const problem = !task
+          ? "задачи нет в проектах цепочки"
+          : task.id === home.id
+            ? "это задача-дом"
+            : task.status !== "todo"
+              ? `статус ${STATUS_LABELS[task.status]}, а нужен Todo`
+              : has(task, "question")
+                ? "у задачи метка question"
+                : busy.has(task.id)
+                  ? "на задаче уже работает агент"
+                  : null;
+        if (problem) {
+          journal(`Передающий выбрал ${choice.key}, выбор не подходит: ${problem}. Очередь идёт по коду.`);
+          actions.push({ kind: "chainState", patch: { firstTaskId: null } });
+        } else {
+          journal(`Передающий: первой ${choice.key}${choice.why ? ` — ${choice.why}` : ""}.`);
+          actions.push({ kind: "chainState", patch: { firstTaskId: task!.id } });
+        }
+      }
+      close(run, "choice", { suggestion: choice.key ?? "нет", reportCommentId: lastOwn?.id ?? null });
+      if (chain.archiveHandoffAgents) archive(run, true);
+      return;
+    }
+    const fail = (why: string) => {
+      close(run, "failed", { detail: why });
+      if (agent) archive(run, true);
+      if (run.attempt < 2 && launchesLeft > 0) {
+        launchesLeft -= 1;
+        handoffOpen = true;
+        actions.push({ kind: "launchHandoff", presetName: retryPresetName(chain.handoff.preset, chain.handoff.fallbackPreset), attempt: 2, reportRunIds: [], planMtime: s.planMtime, retryOfRunId: run.id });
+        return;
+      }
+      journal(`Передающий не справился: ${why}. Очередь идёт по коду.`);
+      notify(home.key, `передающий упал дважды (${why}).`, `notify:handoff-failed:${run.id}`);
+    };
+    if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
+    if (!agent) return fail("сессия передающего закрыта без ответа");
+    if (agent.pendingPermissionIds.length > 0) notifyPermissions(home, agent.pendingPermissionIds);
+    if (now - Date.parse(run.startedAt) > chain.handoffTimeoutMinutes * MINUTE && agent.pendingPermissionIds.length === 0) {
+      return fail(`молчит дольше ${chain.handoffTimeoutMinutes} мин`);
+    }
+    if (turnDone && run.lastTurn === "completed") {
+      close(run, "none");
+      journal("Передающий закончил без строки «Первой:». Очередь идёт по коду.");
+      if (chain.archiveHandoffAgents) archive(run, true);
+      return;
+    }
+    handoffOpen = true;
+  };
+
+  const reviewRound = (taskId: string) => allRuns(taskId).filter((r) => r.role === "reviewer" && r.outcome === "returned").length + 1;
+
+  for (const run of s.openRuns) {
+    if (run.role === "executor") onExecutor(run);
+    else if (run.role === "reviewer") onReviewer(run);
+    else onHandoff(run);
+  }
+
+  // ── Owner acceptance (In Review + approve) ───────────────────────────
+  const awaitingOwner = new Set<string>();
+  for (const task of tasks) {
+    if (task.status !== "in_review" || touched.has(task.id)) continue;
+    const since = inReviewSince(task);
+    const lastReview = (s.taskRuns.get(task.id) ?? []).filter((r) => r.role === "reviewer" && r.endedAt).at(-1);
+    if (!lastReview || lastReview.outcome !== "owner" || lastReview.startedAt < since) continue;
+    awaitingOwner.add(task.id);
+    const reply = task.comments.find((c) => c.kind === "user" && c.createdAt > lastReview.endedAt!);
+    if (reply) {
+      if (isOwnerYes(reply.body)) {
+        setStatus(task, { status: "done", remove: ["approve", "rework"] });
+        journal(`${task.key}: владелец принял.`);
+      } else {
+        setStatus(task, { status: "todo", add: ["rework"], remove: ["approve"] });
+        actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "owner-rework", workspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id), note: reply.id } });
+        journal(`${task.key}: замечания владельца — на доработку.`);
+      }
+    } else if (!has(task, "approve")) {
+      setStatus(task, { status: "done", remove: ["rework"] });
+      journal(`${task.key}: владелец снял approve — принято.`);
+    }
+  }
+
+  // The home task stays On Hold: upstream does not nudge it or list it in Needs you.
+  if (!["on_hold", "done", "canceled"].includes(home.status)) {
+    setStatus(home, { status: "on_hold" });
+    journal(`Задача-дом ${home.key} возвращена в On Hold.`, `home-onhold:${chain.id}:${home.updatedAt}`);
+  }
+
+  // ── Who is at work ───────────────────────────────────────────────────
+  const relayAgents = new Set(s.openRuns.map((r) => r.agentId).filter(Boolean));
+  const counted = new Set<string>();
+  for (const task of tasks) {
+    if (task.status === "done" || task.status === "canceled") continue;
+    for (const thread of task.threads) {
+      const agent = s.live.get(thread.threadId);
+      if (!agent || relayAgents.has(agent.id) || counted.has(agent.id)) continue;
+      if (WORKING.has(agent.status) || agent.pendingPermissionIds.length > 0) {
+        counted.add(agent.id);
+        chainWorking += 1;
+        busy.add(task.id);
+      }
+    }
+  }
+  const boardWorking = () => s.boardWorkingElsewhere + chainWorking + (handoffOpen ? 1 : 0);
+
+  // ── Handoff ──────────────────────────────────────────────────────────
+  const hours = inWorkHours(now, chain.workHours);
+  const planChanged = chain.planFile !== null && s.planMtime !== null && s.planMtime !== s.state.planMtimeSeen;
+  const handoffNeeded = s.unhandedReports.length > 0 || planChanged;
+  const blocked = new Set<"hours" | "launches" | "maxAgents">();
+  let launched = 0;
+  if (handoffNeeded && !handoffOpen) {
+    if (!hours) blocked.add("hours");
+    else if (launchesLeft <= 0) blocked.add("launches");
+    else if (boardWorking() >= config.maxAgents) blocked.add("maxAgents");
+    else {
+      launchesLeft -= 1;
+      launched += 1;
+      handoffOpen = true;
+      actions.push({ kind: "launchHandoff", presetName: chain.handoff.preset, attempt: 1, reportRunIds: s.unhandedReports.map((r) => r.id), planMtime: s.planMtime });
+    }
+  }
+
+  // ── Queue ────────────────────────────────────────────────────────────
+  const queue = buildQueue(s, { exclude: new Set([...busy, ...touched]), awaitingOwner });
+  let firstConsumed = false;
+  for (const item of queue) {
+    const urgent = item.group === 1;
+    if (item.kind === "executor" && handoffOpen && !urgent) continue;
+    if (!hours && !urgent) {
+      blocked.add("hours");
+      continue;
+    }
+    if (launchesLeft <= 0) {
+      blocked.add("launches");
+      break;
+    }
+    const extra = urgent ? config.urgentExtra : 0;
+    if (chainWorking >= chain.concurrency + extra) continue;
+    if (boardWorking() >= config.maxAgents + extra) {
+      blocked.add("maxAgents");
+      continue;
+    }
+    const cfg = executorConfig(item.task);
+    if (!cfg) {
+      journal(`${item.task.key}: нет заготовки исполнителя для проекта ${item.task.prefix}.`, `nopreset:${item.task.id}:${today}`);
+      continue;
+    }
+    if (item.kind === "reviewer") {
+      if (cfg.reviewPresets.length === 0) {
+        actions.push({ kind: "ownerAcceptance", taskId: item.task.id, reason: "у проекта нет заготовки проверяющего" });
+        continue;
+      }
+      const executorProvider = executorProviderFor(item.task);
+      const presetName = pickReviewPreset(cfg.reviewPresets, executorProvider, presetFor);
+      actions.push({ kind: "launchReviewer", taskId: item.task.id, presetName, attempt: 1, round: reviewRound(item.task.id), executorWorkspaceId: executorWorkspace(item.task.id), reportCommentId: executorReport(item.task.id) });
+    } else {
+      actions.push({
+        kind: "launchExecutor",
+        taskId: item.task.id,
+        presetName: cfg.preset,
+        attempt: 1,
+        reason: item.resume ? "resume" : "queue",
+        resume: item.resume,
+        urgent,
+      });
+      if (item.task.id === s.state.firstTaskId) firstConsumed = true;
+    }
+    launchesLeft -= 1;
+    launched += 1;
+    chainWorking += 1;
+  }
+  if (firstConsumed) actions.push({ kind: "chainState", patch: { firstTaskId: null } });
+
+  function executorProviderFor(task: TaskView): string | null {
+    const run = allRuns(task.id).filter((r) => r.role === "executor").at(-1);
+    if (run?.provider) return run.provider;
+    const thread = task.threads.filter((t) => t.presetName).at(-1);
+    return (thread?.presetName && presetFor(thread.presetName)?.providerId) || null;
+  }
+
+  // ── Pause notices and sleep ──────────────────────────────────────────
+  if (blocked.has("hours")) journal("Пауза: нерабочие часы.", `pause:hours:${chain.id}:${today}`);
+  if (blocked.has("launches")) {
+    journal(`Пауза: лимит запусков ${chain.limits.launchesPerDay} в сутки исчерпан.`, `pause:launches:${chain.id}:${today}`);
+    notify(home.key, `лимит запусков ${chain.limits.launchesPerDay} на сегодня исчерпан, цепочка на паузе до завтра.`, `notify:pause:launches:${chain.id}:${today}`);
+  }
+  if (blocked.has("maxAgents")) {
+    journal(`Пауза: на доске уже ${config.maxAgents} агентов (maxAgents).`, `pause:max:${chain.id}:${today}`);
+  }
+  const openLeft = s.openRuns.some((r) => !closed.has(r.id));
+  // Sleep only in a quiet pass: a run closed or a status set now may bring work on the next one.
+  const idle = !openLeft && closed.size === 0 && touched.size === 0 && launched === 0 && queue.length === 0 && !handoffNeeded && chainWorking === 0 && !handoffOpen;
+  if (idle && !s.state.asleepSince) {
+    const at = new Date(now).toISOString();
+    actions.push({ kind: "chainState", patch: { asleepSince: at } });
+    journal("Сон: работы нет.");
+    notify(home.key, "работы нет, цепочка спит. Новая задача в Todo или ответ в задаче-доме её разбудит.", `notify:sleep:${chain.id}:${at}`);
+  } else if (!idle && s.state.asleepSince && (launched > 0 || queue.length > 0 || handoffNeeded)) {
+    actions.push({ kind: "chainState", patch: { asleepSince: null } });
+    journal("Цепочка проснулась: есть работа.");
+  }
+  return actions;
+}
+
+export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<string>; awaitingOwner?: ReadonlySet<string> } = {}): QueueItem[] {
+  const { chain, config } = s;
+  const tz = chain.workHours?.timezone ?? "UTC";
+  const today = dayKey(s.now, tz);
+  const label = (key: LabelKey) => labelName(config, key);
+  const has = (task: TaskView, key: LabelKey) => task.labels.includes(label(key));
+  const resumes = new Map(s.resumes.map((r) => [r.taskId, r]));
+  const runsToday = (taskId: string, role: "executor" | "reviewer") =>
+    s.runsToday.filter((r) => r.taskId === taskId && r.role === role && dayKey(r.startedAt, tz) === today).length;
+  const reviewed = (task: TaskView) => {
+    const since = inReviewSince(task);
+    const runs = [...(s.taskRuns.get(task.id) ?? []), ...s.openRuns.filter((r) => r.taskId === task.id)];
+    return runs.some((r) => r.role === "reviewer" && r.startedAt >= since);
+  };
+  const items: QueueItem[] = [];
+  for (const task of s.tasks) {
+    if (task.id === s.home?.id || options.exclude?.has(task.id)) continue;
+    if (!chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase())) continue;
+    if (has(task, "epic")) continue; // epics get a lead in stage 4
+    if (task.status === "in_review") {
+      if (has(task, "approve") || options.awaitingOwner?.has(task.id) || reviewed(task)) continue;
+      if (runsToday(task.id, "reviewer") >= chain.limits.runsPerTaskPerDay) continue;
+      items.push({ task, kind: "reviewer", group: 2, resume: null });
+      continue;
+    }
+    if (task.status !== "todo" || has(task, "question")) continue;
+    if (runsToday(task.id, "executor") >= chain.limits.runsPerTaskPerDay) continue;
+    const resume = resumes.get(task.id) ?? null;
+    const group = has(task, "urgent") ? 1 : resume ? 3 : 4;
+    items.push({ task, kind: "executor", group, resume });
+  }
+  const resumeAt = (item: QueueItem) => item.resume?.createdAt ?? "";
+  return items.sort((a, b) => {
+    if (a.group !== b.group) return a.group - b.group;
+    if (a.group === 1) return a.task.createdAt.localeCompare(b.task.createdAt);
+    if (a.group === 2) return inReviewSince(a.task).localeCompare(inReviewSince(b.task));
+    if (a.group === 3) return resumeAt(a).localeCompare(resumeAt(b));
+    const firstA = a.task.id === s.state.firstTaskId ? 0 : 1;
+    const firstB = b.task.id === s.state.firstTaskId ? 0 : 1;
+    if (firstA !== firstB) return firstA - firstB;
+    const rank = priorityRank(a.task.priority) - priorityRank(b.task.priority);
+    if (rank !== 0) return rank;
+    if (a.task.position !== b.task.position) return a.task.position - b.task.position;
+    return a.task.createdAt.localeCompare(b.task.createdAt);
+  });
+}
+
+export function nextReviewPreset(list: readonly string[], current: string | null): string | null {
+  if (list.length === 0) return null;
+  const index = current ? list.indexOf(current) : -1;
+  return list[(index + 1) % list.length] ?? null;
+}
+
+// First review preset whose provider differs from the executor's: Codex checks Claude and back.
+export function pickReviewPreset(
+  list: readonly string[],
+  executorProvider: string | null,
+  presetFor: (name: string) => { providerId: string } | null,
+): string {
+  if (executorProvider) {
+    const other = list.find((name) => {
+      const preset = presetFor(name);
+      return preset && preset.providerId.toLowerCase() !== executorProvider.toLowerCase().split("/")[0];
+    });
+    if (other) return other;
+  }
+  return list[0]!;
+}

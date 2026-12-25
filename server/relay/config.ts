@@ -1,0 +1,166 @@
+// Relay settings (design/README.md §4). No file means the relay is off.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { z } from "zod";
+
+const workHoursSchema = z.object({
+  timezone: z.string().default("UTC"),
+  days: z.array(z.number().int().min(1).max(7)).default([1, 2, 3, 4, 5, 6, 7]),
+  from: z.string().regex(/^\d{2}:\d{2}$/),
+  to: z.string().regex(/^\d{2}:\d{2}$/),
+});
+
+const executorSchema = z.object({
+  preset: z.string().min(1),
+  fallbackPreset: z.string().nullable().default(null),
+  // First preset whose provider differs from the executor's is used (§14).
+  reviewPresets: z.array(z.string().min(1)).default([]),
+});
+
+const chainSchema = z.object({
+  id: z.string().min(1),
+  enabled: z.boolean().default(true),
+  mode: z.enum(["live", "dry-run"]).default("dry-run"),
+  paused: z.boolean().default(false),
+  concurrency: z.number().int().min(0).default(1),
+  projects: z.array(z.string().min(1)).min(1),
+  homeTask: z.string().min(1),
+  planFile: z.string().nullable().default(null),
+  handoff: z.object({
+    preset: z.string().min(1),
+    fallbackPreset: z.string().nullable().default(null),
+    triageBatch: z.number().int().min(1).default(10),
+  }),
+  // Epic lead: stage 4, accepted and ignored for now.
+  lead: z.unknown().optional(),
+  executors: z.record(z.string(), executorSchema),
+  limits: z.object({
+    launchesPerDay: z.number().int().min(0).default(20),
+    runsPerTaskPerDay: z.number().int().min(1).default(3),
+    maxReworks: z.number().int().min(0).default(2),
+  }).default({ launchesPerDay: 20, runsPerTaskPerDay: 3, maxReworks: 2 }),
+  workHours: workHoursSchema.nullable().default(null),
+  reportGraceMinutes: z.number().min(0).default(2),
+  handoffTimeoutMinutes: z.number().min(1).default(15),
+  askLeadHoldMinutes: z.number().min(1).default(30),
+  archiveHandoffAgents: z.boolean().default(true),
+});
+
+const DEFAULT_SKILLS = {
+  executor: "relay-executor",
+  reviewer: "relay-reviewer",
+  handoff: "relay-handoff",
+  lead: "epic-lead",
+};
+
+export const LABEL_KEYS = ["question", "urgent", "approve", "owner", "rework", "rethink", "waiting", "ask-lead", "bug", "task", "epic"] as const;
+export type LabelKey = (typeof LABEL_KEYS)[number];
+
+const relaySchema = z.object({
+  version: z.literal(1),
+  notifyCommand: z.array(z.string()).min(1).nullable().default(null),
+  maxAgents: z.number().int().min(0).default(3),
+  urgentExtra: z.number().int().min(0).default(1),
+  skills: z.object({
+    executor: z.string().default(DEFAULT_SKILLS.executor),
+    reviewer: z.string().default(DEFAULT_SKILLS.reviewer),
+    handoff: z.string().default(DEFAULT_SKILLS.handoff),
+    lead: z.string().default(DEFAULT_SKILLS.lead),
+  }).default(DEFAULT_SKILLS),
+  labels: z.record(z.string(), z.string()).default({}),
+  // Archive: stage 3, accepted and ignored for now.
+  archive: z.unknown().optional(),
+  chains: z.array(chainSchema).default([]),
+}).superRefine((config, ctx) => {
+  const ids = new Set<string>();
+  for (const chain of config.chains) {
+    if (ids.has(chain.id)) ctx.addIssue({ code: "custom", message: `duplicate chain id "${chain.id}"` });
+    ids.add(chain.id);
+    for (const prefix of chain.projects) {
+      if (!chain.executors[prefix]) {
+        ctx.addIssue({ code: "custom", message: `chain "${chain.id}": no executor preset for project ${prefix}` });
+      }
+    }
+  }
+});
+
+export type RelayConfig = z.infer<typeof relaySchema>;
+export type ChainConfig = RelayConfig["chains"][number];
+export type ExecutorConfig = z.infer<typeof executorSchema>;
+export type WorkHours = z.infer<typeof workHoursSchema>;
+
+export type RelayConfigResult =
+  | { status: "missing" }
+  | { status: "invalid"; error: string }
+  | { status: "ok"; config: RelayConfig };
+
+export function relayConfigPath(dataDir: string): string {
+  return join(dataDir, "relay.json");
+}
+
+// relay.json may carry // and /* */ comments (the plan's example does).
+export function stripJsonComments(text: string): string {
+  let out = "";
+  let inString = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    const next = text[i + 1];
+    if (inString) {
+      out += ch;
+      if (ch === "\\") {
+        out += next ?? "";
+        i += 1;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      out += ch;
+    } else if (ch === "/" && next === "/") {
+      while (i < text.length && text[i] !== "\n") i += 1;
+      out += "\n";
+    } else if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i += 1;
+    } else {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+export function parseRelayConfig(text: string): RelayConfigResult {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(stripJsonComments(text));
+  } catch (error) {
+    return { status: "invalid", error: `relay.json is not valid JSON: ${(error as Error).message}` };
+  }
+  const parsed = relaySchema.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      status: "invalid",
+      error: parsed.error.issues.map((issue) => `${issue.path.join(".") || "relay.json"}: ${issue.message}`).join("; "),
+    };
+  }
+  return { status: "ok", config: parsed.data };
+}
+
+// Re-read on every reconcile, so edits (concurrency, pause) apply without a restart.
+export function readRelayConfig(dataDir: string): RelayConfigResult {
+  let text: string;
+  try {
+    text = readFileSync(relayConfigPath(dataDir), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing" };
+    return { status: "invalid", error: `relay.json cannot be read: ${(error as Error).message}` };
+  }
+  return parseRelayConfig(text);
+}
+
+export function labelName(config: RelayConfig, key: LabelKey): string {
+  return config.labels[key] ?? key;
+}
