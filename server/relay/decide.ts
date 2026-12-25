@@ -345,7 +345,9 @@ export function decide(s: ChainSnapshot): Action[] {
                   ? "задача не готова к работе (owner, epic, waiting или rethink)"
                   : busy.has(task.id)
                   ? "на задаче уже работает агент"
-                  : null;
+                  : executorDayLimit(s, task.id)
+                    ? `сегодня её не запустить: ${executorDayLimit(s, task.id)}`
+                    : null;
         if (problem) {
           journal(`Передающий выбрал ${choice.key}, выбор не подходит: ${problem}. Очередь идёт по коду.`, undefined, "choice", task?.id, run.agentId ?? undefined);
           actions.push({ kind: "chainState", patch: { firstTaskId: null } });
@@ -521,14 +523,17 @@ export function decide(s: ChainSnapshot): Action[] {
   // refill wake it only when its answer can change what runs next.
   // The last choice still waits in Todo (a slot or the shared folder is taken): a new handoff
   // would name it again. Reports wait for the next handoff unless one suggests another ready task.
+  // A choice the queue will not start today (runsPerTaskPerDay, two failures) waits for nothing:
+  // it holds back neither reports nor refill.
+  const launchable = (task: TaskView) => inChain(task) && isReadyTodo(task) && !busy.has(task.id) && executorDayLimit(s, task.id) === null;
   const pendingFirst = (() => {
     const first = s.state.firstTaskId ? byId.get(s.state.firstTaskId) : undefined;
-    return first && inChain(first) && isReadyTodo(first) && !busy.has(first.id) && !touched.has(first.id) ? first : null;
+    return first && launchable(first) && !touched.has(first.id) ? first : null;
   })();
   const suggestsOther = (report: RelayRun) => {
     const key = report.suggestion?.trim().split(/\s+/)[0]?.toUpperCase();
     const suggested = key ? byKey.get(key) : undefined;
-    return Boolean(suggested && suggested.id !== pendingFirst?.id && inChain(suggested) && isReadyTodo(suggested) && !busy.has(suggested.id));
+    return Boolean(suggested && suggested.id !== pendingFirst?.id && launchable(suggested));
   };
   const reportsNeed = s.unhandedReports.length > 0 && (!pendingFirst || s.unhandedReports.some(suggestsOther));
   if (s.unhandedReports.length > 0 && !reportsNeed) {
@@ -758,6 +763,22 @@ function untriagedInbox(s: ChainSnapshot): TaskView[] {
   return s.tasks.filter((t) => t.prefix.toUpperCase() === inbox && t.status === "todo" && t.id !== s.home?.id && !s.inboxTriaged.has(t.id));
 }
 
+/**
+ * Why the queue will not start an executor on this task today, or null: runsPerTaskPerDay is used
+ * up, or two executor runs failed today (twoFailures, again tomorrow). One rule for the queue, the
+ * handoff's choice and the waiting choice (PLG-30).
+ */
+export function executorDayLimit(s: ChainSnapshot, taskId: string): string | null {
+  const tz = s.chain.workHours?.timezone ?? "UTC";
+  const today = dayKey(s.now, tz);
+  const runs = s.runsToday.filter((r) => r.taskId === taskId && r.role === "executor");
+  const limit = s.chain.limits.runsPerTaskPerDay;
+  const started = runs.filter((r) => dayKey(r.startedAt, tz) === today).length;
+  if (started >= limit) return `запусков исполнителя сегодня ${started} из ${limit}`;
+  if (runs.filter((r) => r.outcome === "failed").length >= 2) return "два запуска исполнителя сегодня не удались";
+  return null;
+}
+
 export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<string>; awaitingOwner?: ReadonlySet<string> } = {}): QueueItem[] {
   const unsorted = new Set(untriagedInbox(s).map((t) => t.id));
   const { chain, config } = s;
@@ -787,9 +808,7 @@ export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<st
       continue;
     }
     if (task.status !== "todo" || has(task, "question") || has(task, "owner") || isBlocked(task, has)) continue;
-    if (runsToday(task.id, "executor") >= chain.limits.runsPerTaskPerDay) continue;
-    // Two failed executor runs today (twoFailures): again tomorrow.
-    if (s.runsToday.filter((r) => r.taskId === task.id && r.role === "executor" && r.outcome === "failed").length >= 2) continue;
+    if (executorDayLimit(s, task.id)) continue;
     const resume = resumes.get(task.id) ?? null;
     const group = has(task, "urgent") ? 1 : resume ? 3 : 4;
     items.push({ task, kind: "executor", group, resume });

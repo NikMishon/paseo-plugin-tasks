@@ -774,6 +774,52 @@ describe("relay: fewer handoff launches (PLG-30)", () => {
     }
   });
 
+  // Review round 1: a choice the queue will not start today (two failures, runsPerTaskPerDay) must not
+  // hold back reports and refill, or the chain falls asleep with work on the board.
+  const failedRun = (msAgo: number) =>
+    run({ role: "executor", taskId: "t-PLG-5", startedAt: iso(msAgo), endedAt: iso(msAgo - MIN), outcome: "failed", detail: "ошибка хода" });
+  const doneRun = (msAgo: number) =>
+    run({ role: "executor", taskId: "t-PLG-5", startedAt: iso(msAgo), endedAt: iso(msAgo - MIN), outcome: "reported" });
+  for (const [why, runsToday] of [
+    ["two failed runs today", [failedRun(90 * MIN), failedRun(60 * MIN)]],
+    ["runsPerTaskPerDay used up", [doneRun(150 * MIN), doneRun(120 * MIN), doneRun(90 * MIN)]],
+  ] as const) {
+    it(`a choice the queue will not start today (${why}) holds back neither reports nor refill; the chain does not sleep`, () => {
+      const tasks = [task("PLG-5"), task("PLG-7", { status: "backlog" }), task("PLG-8", { status: "done" })];
+      const report = run({ role: "executor", taskId: "t-PLG-8", endedAt: iso(MIN), outcome: "reported", suggestion: "нет" });
+      const base = { tasks, runsToday: [...runsToday], state: stateWith({ firstTaskId: "t-PLG-5" }) };
+      expect(buildQueue(snap(base))).toEqual([]);
+      const withReport = decide(snap({ ...base, unhandedReports: [report] }));
+      expect(of(withReport, "launchHandoff")).toHaveLength(1);
+      expect(of(withReport, "journal").some((j) => j.text.startsWith("Передающий не нужен"))).toBe(false);
+      expect(of(withReport, "chainState").some((a) => a.patch.asleepSince)).toBe(false);
+      // Refill alone, refillEveryMinutes after the last handoff: the stuck choice does not hold it back.
+      const refill = decide(snap({ ...base, taskRuns: new Map([["t-PLG-1", [lastHandoff(31 * MIN)]]]) }));
+      expect(of(refill, "launchHandoff")[0]).toMatchObject({ refill: { todo: 1, min: 3 } });
+      // The handoff can not name it first again today.
+      const h = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "completed", lastMessage: "Первой: PLG-5 — срочно" });
+      const answer = decide(snap({ ...base, openRuns: [h], live: new Map([[h.agentId!, agent(h.agentId!, "idle")]]) }));
+      expect(of(answer, "journal").find((j) => j.event === "choice")!.text).toContain("выбор не подходит: сегодня её не запустить");
+      expect(of(answer, "chainState").find((a) => "firstTaskId" in a.patch)!.patch.firstTaskId).toBeNull();
+    });
+  }
+
+  it("one failed run today is not a limit: the choice waiting for the shared folder still holds the handoff back", () => {
+    const exec = working();
+    const s = snap({
+      cfg: folderCfg(),
+      tasks: [...board(), task("PLG-8", { status: "in_review" })],
+      openRuns: [exec],
+      live: new Map([[exec.agentId!, agent(exec.agentId!)]]),
+      runsToday: [failedRun(60 * MIN)],
+      unhandedReports: [run({ role: "executor", taskId: "t-PLG-8", endedAt: iso(MIN), outcome: "reported", suggestion: "нет" })],
+      state: stateWith({ firstTaskId: "t-PLG-5" }),
+    });
+    const actions = decide(s);
+    expect(of(actions, "launchHandoff")).toHaveLength(0);
+    expect(of(actions, "journal").some((j) => j.text.startsWith("Передающий не нужен: его выбор PLG-5"))).toBe(true);
+  });
+
   it("the handoff is told its waiting choice and that In Progress is not a choice", () => {
     const text = handoffInstructions({ chain: "factory", skill: "relay-handoff", planFile: null, projects: ["PLG"], limits: "", board: [], reports: [], queue: [], journal: [], pendingFirst: "PLG-5" });
     expect(text).toContain("Прошлый выбор PLG-5 ещё ждёт запуска");
