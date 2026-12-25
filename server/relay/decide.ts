@@ -448,7 +448,8 @@ export function decide(s: ChainSnapshot): Action[] {
       } else {
         setStatus(task, { status: "todo", add: ["rework"], remove: ["approve"] });
         actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "owner-rework", workspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id), note: reply.comment.id } });
-        journal(`${task.key}: замечания владельца — на доработку.`);
+        const quoted = reply.text.replace(/\s+/g, " ").trim();
+        journal(`${task.key}: замечания владельца — на доработку («${quoted.length > 120 ? `${quoted.slice(0, 119)}…` : quoted}»).`);
       }
     } else if (!has(task, "approve")) {
       setStatus(task, { status: "done", remove: ["rework"] });

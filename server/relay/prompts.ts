@@ -61,9 +61,33 @@ export function parseVerdict(text: string): { verdict: Verdict; why: string } | 
   return { verdict, why: (match[2] ?? "").replace(/^[\s—–:-]+/, "").trim() };
 }
 
-// The owner's «да» (decision 9): a comment that starts with one of these words.
+// The owner's «да» (decision 9, PLG-27). He answers in his own words («Все отлично», «хорошо,
+// принимаю», «супер»), so: a reply is a yes when it has nothing to fix — no negation, no request,
+// no question — and either starts with a plain yes or is short and has a yes word anywhere.
+// Anything else is remarks (rework); a long free reply is never guessed as a yes.
+const YES_WORDS = [
+  "да", "ага", "угу", "ок", "окей", "ok", "okay", "оке", "норм", "нормально", "отлично", "отл", "хорошо", "хор",
+  "супер", "класс", "классно", "круто", "прекрасно", "замечательно", "здорово", "огонь", "годится", "подходит",
+  "устраивает", "пойдет", "сойдет", "верно", "правильно", "работает", "принято", "принята", "принят", "принимаю",
+  "приму", "одобряю", "одобрено", "согласен", "согласна", "апрув", "апруваю", "approve", "approved", "lgtm", "good",
+  "great", "fine", "yes", "можно", "спасибо", "+", "👍", "✅", "🔥", "👌",
+];
+// Words that ask for a change or say no; «не»/«нет» anywhere make it remarks («всё ок, но не та кнопка»).
+const NOT_YES = String.raw`(нет|не|ни|но|нельзя|лучше|осталось|остается|однако|только|кроме|хотя|зато|а\s+вот|поправ\S*|исправ\S*|передела\S*|переделк\S*|измени\S*|поменя\S*|убер\S*|убра\S*|добав\S*|верни\S*|вернуть|верните|вернул\S*|замечан\S*|ошибк\S*|ошибся|баг\S*|слома\S*|почин\S*|доработ\S*|додела\S*|сделай\S*|сделать|надо|нужно|нужн[аоы]|должн\S*|проверь\S*|посмотри\S*|подожди\S*|стоп|отмен\S*|потом|рано|плохо|криво|no|not|don'?t|fix\S*|but|wait|change\S*)`;
+const YES_RE = YES_WORDS.map((w) => w.replace(/[+]/g, "\\$&")).join("|");
+const BOUND_START = String.raw`(?:^|(?<=[\s.,;:!?(«"'—–-]))`;
+const NOT_YES_RE = new RegExp(BOUND_START + NOT_YES + END, "i");
+// A long reply is a yes only when it opens with a plain yes (decision 9 words); «отлично, теперь …» is not.
+const STARTS_YES_RE = new RegExp(String.raw`^(?:да|ок|ok|okay|принято|принимаю|одобряю|согласен|согласна|апрув|approve|approved|\+|👍)${END}`, "i");
+const HAS_YES_RE = new RegExp(BOUND_START + String.raw`(?:${YES_RE})` + END, "i");
+const SHORT_REPLY_WORDS = 6;
+
 export function isOwnerYes(body: string): boolean {
-  return new RegExp(String.raw`^\s*(да|ок|ok|okay|принято|принимаю|одобряю|согласен|апрув|approve|approved|\+|👍)${END}`, "i").test(body);
+  const text = body.toLowerCase().replace(/ё/g, "е").trim();
+  if (!text || text.includes("?") || NOT_YES_RE.test(text)) return false;
+  if (STARTS_YES_RE.test(text)) return true;
+  const words = text.split(/\s+/).filter((w) => /[\p{L}\p{N}+]|\p{Extended_Pictographic}/u.test(w));
+  return words.length <= SHORT_REPLY_WORDS && HAS_YES_RE.test(text);
 }
 
 // The owner's own words: a Telegram reply arrives as the bridge's comment with the

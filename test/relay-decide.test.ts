@@ -1003,3 +1003,39 @@ describe("relay: «KEY: да» from a batched message (PLG-2 review round 1, def
     expect(of(actions, "setStatus").find((a) => a.taskId === "t-PLG-5")).toBeUndefined();
   });
 });
+
+describe("relay: the owner accepts in his own words (PLG-27, live FVP-1 «Все отлично»)", () => {
+  it("88: free-worded yes accepts; a no, a request or an unrelated note is remarks", () => {
+    const yes = [
+      "Все отлично", "Всё отлично!", "отлично", "хорошо, принимаю", "супер", "Хорошо", "годится", "норм", "принимаю",
+      "можно", "всё верно", "класс, спасибо", "👍", "Да, всё ок", "ок", "апрув",
+      "Да, проверил на телефоне, подключается, сайты открываются, спасибо",
+    ];
+    const no = [
+      "нет", "поправь: кнопка не та", "я подключил телефон по adb", "Отлично, но поправь иконку", "всё ок, только иконка мелкая",
+      "не отлично", "отлично?", "Кнопка не та", "окно не то", "дальше так нельзя", "переделай экран", "хорошо, добавь экспорт",
+      "отлично выглядит, теперь осталось ещё проверить на втором телефоне и планшете", "давай",
+    ];
+    for (const text of yes) expect(isOwnerYes(text), text).toBe(true);
+    for (const text of no) expect(isOwnerYes(text), text).toBe(false);
+  });
+
+  it("89: «Все отлично» from Telegram on owner acceptance → Done, no rework round; remarks are quoted in the feed", () => {
+    const tg = (words: string) =>
+      `**Владелец ответил в Telegram** (основной аккаунт → рабочий аккаунт, получено плагином Telegram)\n\n> 26.12 03:02: ${words}\n\nЭто ответ владельца — равносилен его комментарию в задаче («да», «нет», «поправь: …»).`;
+    const r = run({ role: "reviewer", taskId: "t-FVP-1", endedAt: iso(10 * MIN), outcome: "owner", startedAt: iso(20 * MIN) });
+    const runs = new Map([["t-FVP-1", [r]]]);
+    const answered = (words: string) =>
+      decide(snap({ cfg: config({ projects: ["FVP"], executors: { FVP: { preset: "Dev" } } }), tasks: [task("FVP-1", { status: "in_review", labels: ["approve"], comments: [comment({ kind: "user", authorName: "cli", body: tg(words), createdAt: iso(MIN) })] })], taskRuns: runs }));
+
+    const accepted = answered("Все отлично");
+    expect(of(accepted, "setStatus")[0]).toMatchObject({ taskId: "t-FVP-1", status: "done" });
+    expect(of(accepted, "putResume")).toHaveLength(0);
+    expect(of(accepted, "journal").map((a) => a.text)).toContain("FVP-1: владелец принял.");
+
+    const remarks = answered("я подключил телефон по adb");
+    expect(of(remarks, "setStatus")[0]).toMatchObject({ taskId: "t-FVP-1", status: "todo", addLabels: ["rework"] });
+    expect(of(remarks, "putResume")).toHaveLength(1);
+    expect(of(remarks, "journal").map((a) => a.text)).toContain("FVP-1: замечания владельца — на доработку («я подключил телефон по adb»).");
+  });
+});
