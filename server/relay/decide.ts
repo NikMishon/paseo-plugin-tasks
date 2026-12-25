@@ -370,7 +370,7 @@ export function decide(s: ChainSnapshot): Action[] {
 
   // ── Refill from Backlog (§19b) ───────────────────────────────────────
   const inChain = (task: TaskView) => chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase());
-  const readyTodo = tasks.filter((t) => inChain(t) && t.status === "todo" && !has(t, "question") && !has(t, "epic") && !blockedInTodo(t)).length;
+  const readyTodo = tasks.filter((t) => inChain(t) && t.status === "todo" && !has(t, "question") && !has(t, "owner") && !has(t, "epic") && !blockedInTodo(t)).length;
   const backlog = tasks.filter((t) => inChain(t) && t.status === "backlog" && !has(t, "later"));
   const refillWanted = chain.todoMin > 0 && readyTodo < chain.todoMin && backlog.length > 0;
   const refillFingerprint = `${chain.todoMin}|${readyTodo}|${backlog.map((t) => t.id).sort().join(",")}`;
@@ -440,6 +440,8 @@ export function decide(s: ChainSnapshot): Action[] {
   }
 
   // ── Who is at work ───────────────────────────────────────────────────
+  const foreignWriters = new Map<string, number>();
+  const launchedWriters = new Map<string, number>();
   const relayAgents = new Set(s.openRuns.map((r) => r.agentId).filter(Boolean));
   const counted = new Set<string>();
   for (const task of tasks) {
@@ -451,6 +453,8 @@ export function decide(s: ChainSnapshot): Action[] {
         counted.add(agent.id);
         chainWorking += 1;
         busy.add(task.id);
+        // Someone at work outside review may be writing in the project's folder.
+        if (task.status !== "in_review") foreignWriters.set(task.prefix.toUpperCase(), (foreignWriters.get(task.prefix.toUpperCase()) ?? 0) + 1);
         // A blocked task started by hand: not stopped, only noted (§13).
         if (blockedInTodo(task) || (task.status === "in_progress" && has(task, "waiting"))) {
           journal(`${task.key} запущена вручную, хотя ждёт другую задачу.`, `manual-blocked:${task.id}:${agent.id}`, "note", task.id);
@@ -536,6 +540,15 @@ export function decide(s: ChainSnapshot): Action[] {
       actions.push({ kind: "ownerAcceptance", taskId: item.task.id, reason: "у проекта нет заготовки проверяющего" });
       continue;
     }
+    // A project without worktrees works in one shared folder: one executor at a time there.
+    if (item.kind === "executor" && !isWorktree(choice.presetName)) {
+      const prefix = item.task.prefix.toUpperCase();
+      if (writersAt(prefix) > 0) {
+        journal(`${prefix}: работа в общей папке проекта, ${item.task.key} ждёт, пока закончит другой исполнитель.`, `shared-folder:${prefix}:${today}`, "note", item.task.id);
+        continue;
+      }
+      launchedWriters.set(prefix, (launchedWriters.get(prefix) ?? 0) + 1);
+    }
     if (item.kind === "reviewer") {
       actions.push({ kind: "launchReviewer", taskId: item.task.id, presetName: choice.presetName, why: choice.why, attempt, round: reviewRound(item.task.id), executorWorkspaceId: executorWorkspace(item.task.id), reportCommentId: executorReport(item.task.id) });
     } else {
@@ -557,6 +570,15 @@ export function decide(s: ChainSnapshot): Action[] {
     chainWorking += 1;
   }
   if (firstConsumed) actions.push({ kind: "chainState", patch: { firstTaskId: null } });
+
+  function isWorktree(presetName: string): boolean {
+    return presetFor(presetName)?.environmentKind === "new-worktree";
+  }
+
+  function writersAt(prefix: string): number {
+    const relay = s.openRuns.filter((r) => r.role === "executor" && !closed.has(r.id) && byId.get(r.taskId)?.prefix.toUpperCase() === prefix).length;
+    return relay + (foreignWriters.get(prefix) ?? 0) + (launchedWriters.get(prefix) ?? 0);
+  }
 
   function executorProviderFor(task: TaskView): string | null {
     const run = allRuns(task.id).filter((r) => r.role === "executor").at(-1);
@@ -630,12 +652,13 @@ export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<st
     if (!chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase())) continue;
     if (has(task, "epic")) continue; // epics get a lead in stage 4
     if (task.status === "in_review") {
-      if (has(task, "approve") || options.awaitingOwner?.has(task.id) || reviewed(task)) continue;
+      // Owner's attention is the labels approve, nik (owner) and question (owner-zones).
+      if (has(task, "approve") || has(task, "owner") || has(task, "question") || options.awaitingOwner?.has(task.id) || reviewed(task)) continue;
       if (runsToday(task.id, "reviewer") >= chain.limits.runsPerTaskPerDay) continue;
       items.push({ task, kind: "reviewer", group: 2, resume: null });
       continue;
     }
-    if (task.status !== "todo" || has(task, "question") || isBlocked(task, has)) continue;
+    if (task.status !== "todo" || has(task, "question") || has(task, "owner") || isBlocked(task, has)) continue;
     if (runsToday(task.id, "executor") >= chain.limits.runsPerTaskPerDay) continue;
     const resume = resumes.get(task.id) ?? null;
     const group = has(task, "urgent") ? 1 : resume ? 3 : 4;

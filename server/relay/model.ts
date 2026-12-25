@@ -50,6 +50,8 @@ export interface PresetView {
   name: string;
   providerId: string;
   fallbackPresetIds: string[];
+  // "new-worktree": every agent in its own worktree; otherwise the project's shared folder.
+  environmentKind?: string;
 }
 
 export interface ChainSnapshot {

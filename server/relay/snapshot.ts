@@ -125,7 +125,7 @@ function taskView(store: TasksApiStore, task: Task, prefix: string, withComments
 }
 
 export function presetViews(store: TasksApiStore): PresetView[] {
-  return store.tasks.listPresets().map((p) => ({ id: p.id, name: p.name, providerId: p.providerId, fallbackPresetIds: p.fallbackPresetIds }));
+  return store.tasks.listPresets().map((p) => ({ id: p.id, name: p.name, providerId: p.providerId, fallbackPresetIds: p.fallbackPresetIds, environmentKind: p.environmentKind }));
 }
 
 const WORKING = new Set(["running", "initializing"]);
