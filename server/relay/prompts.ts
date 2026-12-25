@@ -63,7 +63,15 @@ export function parseVerdict(text: string): { verdict: Verdict; why: string } | 
 
 // The owner's «да» (decision 9): a comment that starts with one of these words.
 export function isOwnerYes(body: string): boolean {
-  return new RegExp(String.raw`^\s*(да|ок|ok|okay|принято|одобряю|approve|approved)${END}`, "i").test(body);
+  return new RegExp(String.raw`^\s*(да|ок|ok|okay|принято|принимаю|одобряю|согласен|апрув|approve|approved|\+|👍)${END}`, "i").test(body);
+}
+
+// The owner's own words: a Telegram reply arrives as the bridge's comment with the
+// message quoted ("> 26.12 02:05: да"); an app comment is the text itself.
+export function ownerReplyText(body: string): string {
+  if (!body.startsWith("**Владелец ответил в Telegram**")) return body;
+  const quoted = body.split("\n").filter((line) => line.startsWith(">")).map((line) => line.replace(/^>\s?(\d{1,2}\.\d{1,2}\s+\d{1,2}:\d{2}:\s*)?/, ""));
+  return quoted.join("\n").trim();
 }
 
 export interface ExecutorPromptInput {

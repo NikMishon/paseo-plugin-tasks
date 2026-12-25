@@ -4,7 +4,7 @@ import { STATUS_LABELS, TASK_PRIORITIES, type TaskStatus } from "../../shared/co
 import { choosePreset, type PresetRequest } from "./choose";
 import { labelName, type LabelKey } from "./config";
 import type { Action, ChainSnapshot, CommentView, TaskView } from "./model";
-import { isOwnerYes, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
+import { isOwnerYes, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "./prompts";
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
 export { nextReviewPreset, pickReviewPreset } from "./choose";
@@ -78,6 +78,8 @@ export function decide(s: ChainSnapshot): Action[] {
   const byId = new Map(s.tasks.map((t) => [t.id, t]));
   const byKey = new Map(s.tasks.map((t) => [t.key.toUpperCase(), t]));
   const closed = new Set<string>();
+  // Tasks whose check failed in this pass (the run is not in taskRuns yet).
+  const failedNow = new Set<string>();
   const touched = new Set<string>();
   const busy = new Set<string>();
   let chainWorking = 0;
@@ -94,8 +96,12 @@ export function decide(s: ChainSnapshot): Action[] {
     touched.add(run.taskId);
     actions.push({ kind: "closeRun", runId: run.id, outcome, ...extra });
   };
-  const notify = (taskKey: string, message: string, onceKey: string) =>
-    actions.push({ kind: "notify", taskKey, message: `${chain.id}: ${message}`, onceKey });
+  // Owner notifications (rule of 2026-12-26, §19d): "decision" — only what the owner must decide,
+  // human text, batched; "digest" — automation trouble, one line in a daily digest. The rest is the feed.
+  const decision = (task: TaskView, message: string, onceKey: string) =>
+    actions.push({ kind: "notify", channel: "decision", taskKey: task.key, message: `«${task.title}» (${task.key}): ${message}`, onceKey });
+  const digest = (taskKey: string, message: string, onceKey: string, holdMinutes?: number) =>
+    actions.push({ kind: "notify", channel: "digest", taskKey, message, onceKey, ...(holdMinutes ? { holdMinutes } : {}) });
   const setStatus = (task: TaskView, patch: { status?: TaskStatus; add?: LabelKey[]; remove?: LabelKey[] }) => {
     touched.add(task.id);
     actions.push({ kind: "setStatus", taskId: task.id, status: patch.status, addLabels: patch.add, removeLabels: patch.remove });
@@ -179,7 +185,7 @@ export function decide(s: ChainSnapshot): Action[] {
     if (task.stopped) {
       close(run, "stuck", report());
       actions.push({ kind: "comment", taskId: task.id, onceKey: `stuck:${run.id}`, body: "Эстафета: исполнитель застрял (толчок не помог), место освобождено." });
-      notify(task.key, `${task.key} застряла: исполнитель молчит после толчка.`, `notify:stuck:${run.id}`);
+      digest(task.key, `${task.key} «${task.title}»: исполнитель застрял, место освобождено.`, `notify:stuck:${run.id}`);
       return;
     }
     if (!agent) {
@@ -195,11 +201,12 @@ export function decide(s: ChainSnapshot): Action[] {
     }
   };
 
-  // Two attempts failed: the owner decides (On Hold + question is waiting on a person).
+  // Two attempts failed: an automation failure, not the owner's decision. The task waits in Todo
+  // and the queue tries again tomorrow (buildQueue skips it today); one digest line.
   const twoFailures = (task: TaskView, runId: string, error: string) => {
-    setStatus(task, { status: "on_hold", add: ["question"] });
-    actions.push({ kind: "comment", taskId: task.id, onceKey: `two-failures:${runId}`, body: `Эстафета: две попытки упали, решение за владельцем. Последняя ошибка: ${error}` });
-    notify(task.key, `${task.key}: две попытки исполнителя упали (${error}).`, `notify:two-failures:${runId}`);
+    setStatus(task, { status: "todo" });
+    journal(`${task.key}: две попытки исполнителя упали (${error}); снова — завтра.`, `two-failures:${runId}`, "error", task.id);
+    digest(task.key, `${task.key} «${task.title}»: две попытки исполнителя упали (${error}), повтор завтра.`, `notify:two-failures:${runId}`);
   };
 
   const holdSlot = (run: RelayRun, task: TaskView) => {
@@ -207,8 +214,13 @@ export function decide(s: ChainSnapshot): Action[] {
     if (run.role !== "handoff") chainWorking += 1;
   };
 
+  // Relay agents should not ask (preset modes); a request is a feed event, and one hanging
+  // longer than 30 minutes goes into the daily digest.
   const notifyPermissions = (task: TaskView, ids: readonly string[]) => {
-    for (const id of ids) notify(task.key, `${task.key}: агент ждёт разрешения.`, `notify:permission:${id}`);
+    for (const id of ids) {
+      journal(`${task.key}: агент ждёт разрешения.`, `permission:${id}`, "note", task.id);
+      digest(task.key, `${task.key} «${task.title}»: агент ждёт разрешения.`, `notify:permission:${id}`, 30);
+    }
   };
 
   // ── Reviewer runs ────────────────────────────────────────────────────
@@ -221,17 +233,17 @@ export function decide(s: ChainSnapshot): Action[] {
     if (verdict) {
       const headNow = s.reviewHeads.get(run.id) ?? null;
       if (run.headBefore && headNow && headNow !== run.headBefore) {
-        close(run, "owner", { detail: "проверяющий менял код", reportCommentId: lastOwn?.id ?? null });
-        setStatus(task, { add: ["approve"] });
-        actions.push({ kind: "comment", taskId: task.id, onceKey: `head-changed:${run.id}`, body: "Эстафета: проверяющий менял код (HEAD ветки изменился), вердикт не принят. Задача — на приёмку владельцу." });
-        notify(task.key, `${task.key}: проверяющий менял код, нужна ваша приёмка.`, `notify:owner:${run.id}`);
+        // An automation failure, never the owner's acceptance: the check runs again in a clean copy.
+        close(run, "failed", { detail: "ветка исполнителя изменилась во время проверки", reportCommentId: lastOwn?.id ?? null });
+        journal(`${task.key}: ветка исполнителя изменилась во время проверки — вердикт не принят, проверка повторится в чистой копии.`, `head-changed:${run.id}`, "error", task.id);
+        failedNow.add(task.id);
       } else if (verdict.verdict === "accepted") {
         close(run, "accepted", { reportCommentId: lastOwn?.id ?? null });
         setStatus(task, { status: "done", remove: ["rework"] });
       } else if (verdict.verdict === "owner") {
         close(run, "owner", { detail: verdict.why, reportCommentId: lastOwn?.id ?? null });
         setStatus(task, { add: ["approve"] });
-        notify(task.key, `${task.key} ждёт вашей приёмки${verdict.why ? `: ${verdict.why}` : ""}.`, `notify:owner:${run.id}`);
+        decision(task, `проверяющий просит вашей приёмки${verdict.why ? ` — ${verdict.why}` : ""}. Ответьте «да» — задача будет Done, или напишите, что поправить.`, `notify:owner:${run.id}`);
       } else {
         const returns = allRuns(task.id).filter((r) => r.role === "reviewer" && r.outcome === "returned").length + 1;
         close(run, "returned", { reportCommentId: lastOwn?.id ?? null, detail: `возврат ${returns}` });
@@ -246,7 +258,7 @@ export function decide(s: ChainSnapshot): Action[] {
             onceKey: `rework-limit:${run.id}`,
             body: `Эстафета: проверяющий вернул задачу ${returns}-й раз, а возвратов не больше ${chain.limits.maxReworks}. Третий круг не запускаю — решение за владельцем.\n\nЗамечания по кругам:\n${history.join("\n")}`,
           });
-          notify(task.key, `${task.key}: ${returns} возврата проверяющего, нужно ваше решение.`, `notify:rework-limit:${run.id}`);
+          decision(task, `исполнитель и проверяющий не сошлись за ${returns} круга, замечания — в карточке. Ответьте: «принять как есть», «вернуть: что сделать» или «отменить».`, `notify:rework-limit:${run.id}`);
         } else {
           setStatus(task, { status: "todo", add: ["rework"] });
           actions.push({ kind: "putResume", resume: { taskId: task.id, reason: "rework", workspaceId: executorWorkspace(task.id), reportCommentId: executorReport(task.id), note: lastOwn?.id ?? null } });
@@ -263,8 +275,9 @@ export function decide(s: ChainSnapshot): Action[] {
     const fail = (why: string) => {
       close(run, "failed", { detail: why });
       if (agent) archive(run, false);
-      // One retry on the next preset, through the queue (limits apply); the second failure goes to the owner.
-      if (Math.max(failedReviews(task).length + 1, run.attempt) >= 2) actions.push({ kind: "ownerAcceptance", taskId: task.id, reason: `агентская проверка не удалась (${why})` });
+      // One retry on the next preset, through the queue (limits apply); after two the queue waits for tomorrow.
+      failedNow.add(task.id);
+      journal(`${task.key}: проверка не удалась (${why}).`, `review-failed:${run.id}`, "error", task.id);
     };
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия проверяющего закрыта без вердикта");
@@ -335,7 +348,7 @@ export function decide(s: ChainSnapshot): Action[] {
       }
       handoffDone(run, null);
       journal(`Передающий не справился: ${why}. Очередь идёт по коду.`, undefined, "error");
-      notify(home.key, `передающий упал дважды (${why}).`, `notify:handoff-failed:${run.id}`);
+      digest(home.key, `передающий упал дважды (${why}), очередь шла по коду.`, `notify:handoff-failed:${run.id}`);
     };
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия передающего закрыта без ответа");
@@ -354,9 +367,10 @@ export function decide(s: ChainSnapshot): Action[] {
   };
 
   // Reviewer runs that failed since the task last went to In Review (launch errors included).
+  // Failed checks of this In Review stay, today only: after two the queue waits for tomorrow.
   const failedReviews = (task: TaskView) => {
     const since = inReviewSince(task);
-    return (s.taskRuns.get(task.id) ?? []).filter((r) => r.role === "reviewer" && r.outcome === "failed" && r.startedAt >= since);
+    return (s.taskRuns.get(task.id) ?? []).filter((r) => r.role === "reviewer" && r.outcome === "failed" && r.startedAt >= since && dayKey(r.startedAt, tz) === today);
   };
   // A handoff whose first attempt failed (now, or in an earlier pass / before a restart) and was not retried yet.
   let handoffRetryOf: RelayRun | null = (() => {
@@ -410,9 +424,9 @@ export function decide(s: ChainSnapshot): Action[] {
     const lastReview = (s.taskRuns.get(task.id) ?? []).filter((r) => r.role === "reviewer" && r.endedAt).at(-1);
     if (!lastReview || lastReview.outcome !== "owner" || lastReview.startedAt < since) continue;
     awaitingOwner.add(task.id);
-    const reply = task.comments.find((c) => c.kind === "user" && c.createdAt > lastReview.endedAt!);
+    const reply = task.comments.find((c) => isOwnerComment(c) && c.createdAt > lastReview.endedAt!);
     if (reply) {
-      if (isOwnerYes(reply.body)) {
+      if (isOwnerYes(ownerReplyText(reply.body))) {
         setStatus(task, { status: "done", remove: ["approve", "rework"] });
         journal(`${task.key}: владелец принял.`);
       } else {
@@ -507,8 +521,10 @@ export function decide(s: ChainSnapshot): Action[] {
 
   // ── Queue ────────────────────────────────────────────────────────────
   const queue = buildQueue(s, { exclude: new Set([...busy, ...touched]), awaitingOwner }).filter((item) => {
-    if (item.kind !== "reviewer" || failedReviews(item.task).length < 2) return true;
-    actions.push({ kind: "ownerAcceptance", taskId: item.task.id, reason: "агентская проверка дважды не удалась" });
+    if (item.kind !== "reviewer" || failedReviews(item.task).length + (failedNow.has(item.task.id) ? 1 : 0) < 2) return true;
+    // Two failed checks today: not the owner's acceptance; the check is tried again tomorrow.
+    journal(`${item.task.key}: проверка дважды не удалась, снова — завтра.`, `review-twice:${item.task.id}:${today}`, "error", item.task.id);
+    digest(item.task.key, `${item.task.key} «${item.task.title}»: агентская проверка дважды не удалась, повтор завтра.`, `notify:review-twice:${item.task.id}:${today}`);
     return false;
   });
   let firstConsumed = false;
@@ -547,7 +563,8 @@ export function decide(s: ChainSnapshot): Action[] {
       continue;
     }
     if (choice === "no-reviewer") {
-      actions.push({ kind: "ownerAcceptance", taskId: item.task.id, reason: "у проекта нет заготовки проверяющего" });
+      journal(`${item.task.key}: у проекта ${item.task.prefix} нет заготовки проверяющего — проверка не запущена.`, `noreviewer:${item.task.id}:${today}`, "error", item.task.id);
+      digest(item.task.key, `у проекта ${item.task.prefix} нет заготовки проверяющего, ${item.task.key} ждёт проверки.`, `notify:noreviewer:${item.task.prefix}:${today}`);
       continue;
     }
     // A project without worktrees works in one shared folder: one executor at a time there.
@@ -606,7 +623,6 @@ export function decide(s: ChainSnapshot): Action[] {
   if (blocked.has("hours")) journal("Пауза: нерабочие часы.", `pause:hours:${chain.id}:${today}`, "pause");
   if (blocked.has("launches")) {
     journal(`Пауза: лимит запусков ${chain.limits.launchesPerDay} в сутки исчерпан.`, `pause:launches:${chain.id}:${today}`, "pause");
-    notify(home.key, `лимит запусков ${chain.limits.launchesPerDay} на сегодня исчерпан, цепочка на паузе до завтра.`, `notify:pause:launches:${chain.id}:${today}`);
   }
   if (blocked.has("maxAgents")) {
     journal(`Пауза: на доске уже ${config.maxAgents} агентов (maxAgents).`, `pause:max:${chain.id}:${today}`, "pause");
@@ -618,7 +634,6 @@ export function decide(s: ChainSnapshot): Action[] {
     const at = new Date(now).toISOString();
     actions.push({ kind: "chainState", patch: { asleepSince: at } });
     journal("Сон: работы нет.", undefined, "sleep");
-    notify(home.key, "работы нет, цепочка спит. Новая задача в Todo или ответ в задаче-доме её разбудит.", `notify:sleep:${chain.id}:${at}`);
   } else if (!paused && !idle && s.state.asleepSince && (launched > 0 || queue.length > 0 || handoffNeeded)) {
     actions.push({ kind: "chainState", patch: { asleepSince: null } });
     journal("Цепочка проснулась: есть работа.", undefined, "sleep");
@@ -700,6 +715,8 @@ export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<st
     }
     if (task.status !== "todo" || has(task, "question") || has(task, "owner") || isBlocked(task, has)) continue;
     if (runsToday(task.id, "executor") >= chain.limits.runsPerTaskPerDay) continue;
+    // Two failed executor runs today (twoFailures): again tomorrow.
+    if (s.runsToday.filter((r) => r.taskId === task.id && r.role === "executor" && r.outcome === "failed").length >= 2) continue;
     const resume = resumes.get(task.id) ?? null;
     const group = has(task, "urgent") ? 1 : resume ? 3 : 4;
     items.push({ task, kind: "executor", group, resume });

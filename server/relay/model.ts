@@ -114,7 +114,9 @@ export type Action =
       ownerSeen?: string;
     }
   | { kind: "send"; agentId: string; text: string; onceKey: string; nudgeTaskId?: string; nudgeRunId?: string; nudgeTurns?: number }
-  | { kind: "notify"; taskKey: string; message: string; onceKey: string }
+  // channel "decision": the owner must decide, sent batched; "digest": automation trouble, daily digest.
+  // holdMinutes: counts only while re-emitted for that long (a permission still hanging).
+  | { kind: "notify"; channel?: "decision" | "digest"; taskKey: string; message: string; onceKey: string; holdMinutes?: number }
   | { kind: "comment"; taskId: string; body: string; onceKey?: string }
   | { kind: "setStatus"; taskId: string; status?: TaskStatus; addLabels?: LabelKey[]; removeLabels?: LabelKey[] }
   | { kind: "putResume"; resume: Omit<ResumeRow, "createdAt"> }

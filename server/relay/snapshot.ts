@@ -5,7 +5,7 @@ import type { TasksApiStore } from "../domain";
 import type { Project, Task } from "../types";
 import { labelName, type ChainConfig, type RelayConfig } from "./config";
 import type { ChainSnapshot, LiveAgent, PresetView, TaskView } from "./model";
-import type { RelayState } from "./state";
+import type { RelayRun, RelayState } from "./state";
 import { dayKey } from "./time";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -159,7 +159,8 @@ export interface SnapshotInput {
   chain: ChainConfig;
   live: ReadonlyMap<string, LiveAgent>;
   now: number;
-  gitHead: (workspaceId: string) => Promise<string | null>;
+  // Current tip of what the reviewer must not change (executor's branch, §14.1).
+  gitHead: (run: RelayRun) => Promise<string | null>;
 }
 
 export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot> {
@@ -218,8 +219,8 @@ export async function buildSnapshot(input: SnapshotInput): Promise<ChainSnapshot
 
   const reviewHeads = new Map<string, string | null>();
   for (const run of openRuns) {
-    if (run.role === "reviewer" && run.headBefore && run.workspaceId) {
-      reviewHeads.set(run.id, await input.gitHead(run.workspaceId).catch(() => null));
+    if (run.role === "reviewer" && run.headBefore) {
+      reviewHeads.set(run.id, await input.gitHead(run).catch(() => null));
     }
   }
 

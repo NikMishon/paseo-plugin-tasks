@@ -2,7 +2,9 @@
 // with one import, one start call and one stop call; nothing else upstream changes.
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
-import { act, cleanReviewCopy, gitHeadOf } from "./act";
+import { act, cleanReviewCopy, headOfRun, runFile } from "./act";
+import { isOwnerComment } from "./decide";
+import { flushOutbox, NOTIFY_QUEUED } from "./outbox";
 import { readRelayConfig, labelName, type RelayConfig } from "./config";
 import { resolveBoard } from "./board";
 import { registerActiveRelay, relayStatus, setRelayPaused, type PassSummary } from "./control";
@@ -110,8 +112,24 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
   let followUps = 0;
   const summaries = new Map<string, PassSummary>();
 
+  // notifyCommand: "queued" for exit code 3 (paseo-telegram: no confirmation yet, goes out by itself).
+  const sendNotice = async (config: RelayConfig, taskKey: string, text: string): Promise<"sent" | "queued"> => {
+    if (!config.notifyCommand) throw new Error("нет notifyCommand");
+    const [command, ...args] = config.notifyCommand.map((part) => part.replaceAll("{taskKey}", taskKey).replaceAll("{message}", text));
+    try {
+      if (deps.runCommand) await deps.runCommand(command!, args);
+      else await runFile(command!, args);
+      return "sent";
+    } catch (error) {
+      if ((error as { exitCode?: number | null }).exitCode === NOTIFY_QUEUED) return "queued";
+      throw error;
+    }
+  };
+  let wakeAt: number | null = null;
+
   const reconcile = async (): Promise<boolean> => {
     if (stopped) return false;
+    wakeAt = null;
     const loaded = readRelayConfig(deps.store.dataDir);
     if (loaded.status === "missing") return false;
     if (loaded.status === "invalid") {
@@ -152,11 +170,29 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
           log(`[${chain.id}] у проекта ${project.prefix} включён автозапуск по Todo — в проектах цепочки его нужно выключить (его запуски считаются работающими).`);
         }
       }
-      const snapshot = await buildSnapshot({ store: deps.store, state, config, chain, live, now: at, gitHead: (id) => gitHeadOf(paseo!, id) });
+      const snapshot = await buildSnapshot({ store: deps.store, state, config, chain, live, now: at, gitHead: (run) => headOfRun(paseo!, run) });
       const actions = decide(snapshot);
       const summary = actions.find((a): a is Extract<typeof a, { kind: "summary" }> => a.kind === "summary");
       if (summary) summaries.set(chain.id, { ...summary, at: new Date(at).toISOString() });
       await act(actions, { store: deps.store, domain: deps.domain, paseo, state, config, chain, snapshot, now: at, runCommand: deps.runCommand, log: (m) => log(`[${chain.id}] ${m}`) });
+      if (chain.mode === "live") {
+        const nextFlush = await flushOutbox({
+          db: deps.store.db,
+          chainId: chain.id,
+          now: now(),
+          send: (taskKey, text) => sendNotice(config, taskKey, text),
+          ownerAnsweredSince: (taskKey, since) => {
+            const task = deps.store.tasks.getTaskByKey(taskKey);
+            return Boolean(task && deps.store.tasks.listComments(task.id).some((c) => c.createdAt > since && isOwnerComment({ ...c, threadId: c.threadId ?? null })));
+          },
+          event: (text, taskKey, type) => {
+            const task = taskKey ? deps.store.tasks.getTaskByKey(taskKey) : undefined;
+            state.addEvent({ chainId: chain.id, taskId: task?.id ?? null, taskKey, type, text });
+            log(`[${chain.id}] ${text}`);
+          },
+        });
+        if (nextFlush !== null) wakeAt = wakeAt === null ? nextFlush : Math.min(wakeAt, nextFlush);
+      }
       if (chain.mode === "live" && actions.some((a) => a.kind !== "journal" && a.kind !== "notify" && a.kind !== "send" && a.kind !== "comment" && a.kind !== "archiveCard" && a.kind !== "summary")) changed = true;
     }
     return changed;
@@ -186,6 +222,13 @@ export function startRelay(server: Pick<PluginServerContext, "on"> & Partial<Pic
       .then(reconcile)
       .then((changed) => {
         // Facts changed (a run closed, a launch, a status): look again soon, a bounded number of times.
+        if (wakeAt !== null && !stopped) {
+          const delay = Math.max(1_000, wakeAt - now());
+          if (!timer) timer = setTimeout(() => {
+            timer = null;
+            void runOnce();
+          }, delay);
+        }
         if (changed && followUps < 5) {
           followUps += 1;
           schedule();

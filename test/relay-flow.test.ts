@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createApiStore, createDomainHandlers, type TasksApiStore, type TasksDomain } from "../server/domain";
 import { startRelay, watchDomain, type RelayHandle } from "../server/relay";
 import { RELAY_AUTHOR } from "../server/relay/act";
+import { flushOutbox, initOutbox, putNotice } from "../server/relay/outbox";
 import { confirmRunAgents, loadLiveAgents } from "../server/relay/snapshot";
 import { openTasksDatabase } from "../server/sqlite";
 import { runTasksCli } from "../server/cli-runner";
@@ -254,7 +255,8 @@ describe("relay flow", () => {
 
     await relay!.reconcileNow();
     await relay!.reconcileNow();
-    expect(notices.filter((n) => n[2]!.includes("цепочка спит"))).toEqual([["notify", "PLG-1", expect.stringContaining("factory: работы нет")]]);
+    // Nothing here needs the owner: no Telegram message at all (§19d).
+    expect(notices).toHaveLength(0);
     expect(relayComments(home.id).some((b) => b.startsWith("Запущен «Dev» (claude) на PLG-2 — заготовка проекта PLG"))).toBe(true);
     expect(fake.created).toHaveLength(3);
 
@@ -331,7 +333,7 @@ describe("relay flow", () => {
     expect(relay!.state.listResumes()).toHaveLength(0);
   });
 
-  it("3, 4: one notice per permission request; a failed turn retries once", async () => {
+  it("3, 4: a permission request is a feed event and waits for the digest; a failed turn retries once", async () => {
     const { make } = board();
     const work = make("Work");
     await writeConfig();
@@ -341,7 +343,10 @@ describe("relay flow", () => {
     fake.agents.get(executor.agentId)!.pendingPermissions = [{ id: "perm-7" }];
     await relay!.reconcileNow();
     await relay!.reconcileNow();
-    expect(notices.filter((n) => n[2]!.includes("разрешения"))).toHaveLength(1);
+    expect(notices).toHaveLength(0);
+    expect(relay!.state.listEvents({ type: "note" }).filter((e) => e.text.includes("ждёт разрешения"))).toHaveLength(1);
+    const held = store.db.prepare<[], { channel: string; hold_minutes: number }>("SELECT channel, hold_minutes FROM relay_outbox WHERE key LIKE 'notify:permission:%'").all();
+    expect(held).toEqual([{ channel: "digest", hold_minutes: 30 }]);
     fake.agents.get(executor.agentId)!.pendingPermissions = [];
     await turnEnds(executor.agentId, null, "failed");
     await relay!.reconcileNow(); // closes the run: Todo + retry record
@@ -373,7 +378,7 @@ describe("relay flow", () => {
     expect(store.tasks.getTask(work.id)?.status).toBe("in_review");
   });
 
-  it("a launch error of the reviewer is retried once, then the owner gets it (review blocker 3)", async () => {
+  it("a launch error of the reviewer is retried once, then waits for tomorrow — never the owner (review blocker 3)", async () => {
     const { make } = board();
     const work = make("Work", "in_review");
     await writeConfig({ executors: { PLG: { preset: "Dev", reviewPresets: ["Review Codex", "Review Claude"] } } });
@@ -390,9 +395,9 @@ describe("relay flow", () => {
     errors.mockRestore();
     fake.paseo.workspaces.create = realCreate;
     const runs = relay!.state.listRunsForTask(work.id).filter((r) => r.role === "reviewer");
-    expect(runs.map((r) => [r.attempt, r.outcome])).toEqual([[1, "failed"], [2, "failed"], [1, "owner"]]);
-    expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).toContain("approve");
-    expect(notices.some((n) => n[2]!.includes("ждёт вашей приёмки"))).toBe(true);
+    expect(runs.map((r) => [r.attempt, r.outcome])).toEqual([[1, "failed"], [2, "failed"]]);
+    expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).not.toContain("approve");
+    expect(notices).toHaveLength(0);
   });
 
   it("one workspace per card: a manual delegate reuses the task's live workspace, a new one only without it", async () => {
@@ -443,20 +448,17 @@ describe("relay flow", () => {
     ]);
   });
 
-  it("26b: without review presets In Review goes to the owner with approve; «да» closes it", async () => {
+  it("26b: without review presets the check does not run: an error in the feed, no approve, no message", async () => {
     const { make } = board();
     const work = make("Ready", "in_review");
     await writeConfig({ executors: { PLG: { preset: "Dev", reviewPresets: [] } } });
     start();
     await relay!.reconcileNow();
-    expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).toEqual(["approve"]);
-    expect(notices.filter((n) => n[2]!.includes("ждёт вашей приёмки"))).toHaveLength(1);
     await relay!.reconcileNow();
-    expect(fake.created).toHaveLength(0);
-    await domain.createComment({ taskId: work.id, body: "Да, принято", notify: false });
-    await relay!.reconcileNow();
-    expect(store.tasks.getTask(work.id)?.status).toBe("done");
     expect(store.tasks.listLabelsForTask(work.id)).toHaveLength(0);
+    expect(fake.created).toHaveLength(0);
+    expect(notices).toHaveLength(0);
+    expect(relay!.state.listEvents({ type: "error" }).some((e) => e.text.includes("нет заготовки проверяющего"))).toBe(true);
   });
 
   it("listens to events and stops cleanly", () => {
@@ -568,19 +570,71 @@ describe("relay flow", () => {
     expect(sh(tempDir, "worktree", "list")).not.toContain("review-copies");
   });
 
-  it("83: notifyCommand exit 3 is «queued», not «not sent»", async () => {
-    board();
-    await writeConfig();
-    relay = startRelay(server as never, {
-      store, domain, getPaseo: () => fake.paseo as never, intervalMs: 3_600_000, debounceMs: 3_600_000, log: () => {},
-      runCommand: async () => {
-        throw Object.assign(new Error("Command failed: exit 3"), { exitCode: 3 });
-      },
+  it("83, 84: owner messages — decisions batched per 15 minutes, one per task until answered, exit 3 is «queued», the digest once a day", async () => {
+    const db = store.db;
+    initOutbox(db);
+    let at = Date.parse("2026-12-26T10:00:00.000Z");
+    const sent: [string, string][] = [];
+    const events: string[] = [];
+    let answered = false;
+    const flush = () => flushOutbox({
+      db, chainId: "factory", now: at,
+      send: async (key, text) => (sent.push([key, text]), "queued"),
+      ownerAnsweredSince: () => answered,
+      event: (text) => void events.push(text),
     });
-    await relay.reconcileNow(); // nothing to do → sleep → one notice to the owner
-    const texts = relay.state.listEvents({}).map((e) => e.text);
-    expect(texts.some((t) => t.startsWith("Уведомление в очереди (PLG-1)"))).toBe(true);
-    expect(texts.some((t) => t.startsWith("Уведомление не ушло"))).toBe(false);
+    const decision = (key: string, task: string) => putNotice(db, { key, chainId: "factory", taskKey: task, channel: "decision", text: `«T» (${task}): решите` }, at);
+
+    decision("a", "PLG-5");
+    expect(await flush()).toBeNull();
+    expect(sent).toEqual([["PLG-5", "«T» (PLG-5): решите"]]);
+    expect(events.at(-1)).toContain("в очереди Telegram");
+
+    at += 60_000;
+    decision("b", "PLG-6");
+    decision("c", "PLG-7");
+    decision("d", "PLG-5"); // the owner has not answered PLG-5 yet
+    const next = await flush();
+    expect(sent).toHaveLength(1);
+    expect(next).toBe(Date.parse("2026-12-26T10:15:00.000Z"));
+    expect(events.some((e) => e.includes("не ответил на прошлое сообщение по PLG-5"))).toBe(true);
+    at = next!;
+    await flush();
+    expect(sent).toHaveLength(2);
+    expect(sent[1]![1]).toMatch(/^Нужны ваши решения \(2\):\n1\) «T» \(PLG-6\)/);
+
+    // Digest: a permission counts only after 30 minutes and only while still emitted.
+    putNotice(db, { key: "p1", chainId: "factory", taskKey: "PLG-8", channel: "digest", text: "ждёт разрешения", holdMinutes: 30 }, at);
+    putNotice(db, { key: "f1", chainId: "factory", taskKey: "PLG-9", channel: "digest", text: "две попытки упали" }, at);
+    at += 16 * 60_000;
+    putNotice(db, { key: "p1", chainId: "factory", taskKey: "PLG-8", channel: "digest", text: "ждёт разрешения", holdMinutes: 30 }, at);
+    await flush();
+    expect(sent.at(-1)![1]).toBe("Сводка сбоев автоматики (агенты продолжают сами, ответ не нужен):\n1) две попытки упали");
+    at += 20 * 60_000;
+    putNotice(db, { key: "f2", chainId: "factory", taskKey: "PLG-9", channel: "digest", text: "ещё сбой" }, at);
+    const count = sent.length;
+    expect(await flush()).toBeGreaterThan(at); // the next digest is tomorrow
+    expect(sent).toHaveLength(count);
+    expect(answered).toBe(false);
+  });
+
+  it("86: a finished card's workspace is not archived while an agent of someone else is alive in it", async () => {
+    const { make } = board();
+    const work = make("Work");
+    await writeConfig();
+    start();
+    await relay!.reconcileNow();
+    const executor = fake.created[0]!;
+    // Someone else (a coordinator, a manual session) works in the same workspace.
+    fake.agents.set("stranger", { id: "stranger", status: "idle", provider: "claude", workspaceId: executor.workspaceId, updatedAt: new Date().toISOString(), archivedAt: null, pendingPermissions: [] });
+    await agentSays(executor.agentId, work.id, "Готово.\nПредлагаю следующим: нет");
+    domain.updateTask({ taskId: work.id, status: "done", authorName: "You" });
+    await turnEnds(executor.agentId);
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.archivedWorkspaces).not.toContain(executor.workspaceId);
+    expect(fake.archivedAgents).not.toContain("stranger");
+    expect(relay!.state.listEvents({ type: "archive" }).some((e) => e.text.includes("агент не этой карточки"))).toBe(true);
   });
 
   it("74: relay status without relay.json says the relay is off", async () => {

@@ -5,6 +5,8 @@ import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import type { TasksApiStore, TasksDomain } from "../domain";
 import { join } from "node:path";
 import { createReviewCopy, removeReviewCopy, type ReviewCopy } from "../fork/review-copy";
+import { putNotice } from "./outbox";
+import { loadLiveAgents } from "./snapshot";
 import { describeWorkspace } from "../fork/workspace";
 import type { Preset } from "../types";
 import { labelName, type ChainConfig, type LabelKey, type RelayConfig } from "./config";
@@ -17,8 +19,6 @@ import { dayKey } from "./time";
 type PaseoApi = PluginHandlerContext["paseo"];
 
 export const RELAY_AUTHOR = "Эстафета";
-// Exit code of notifyCommand meaning "queued, will be sent" (paseo-telegram send).
-export const NOTIFY_QUEUED = 3;
 const LOCAL_WORKSPACE_KINDS = new Set(["directory", "local_checkout"]);
 
 export interface ActContext {
@@ -44,6 +44,29 @@ export function runFile(command: string, args: string[], timeoutMs = 70_000): Pr
 }
 
 export const workspaceDirectory = describeWorkspace;
+
+// The executor's folder and branch at review start, and the branch tip now.
+export async function executorHeadRef(dir: string): Promise<{ head: string; ref: string } | null> {
+  try {
+    const head = (await runFile("git", ["-C", dir, "rev-parse", "HEAD"], 15_000)).trim();
+    const branch = (await runFile("git", ["-C", dir, "symbolic-ref", "--short", "-q", "HEAD"], 15_000).catch(() => "")).trim();
+    return head ? { head, ref: JSON.stringify({ dir, branch: branch || null }) } : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function headOfRun(paseo: PaseoApi, run: RelayRun): Promise<string | null> {
+  if (run.headRef) {
+    const { dir, branch } = JSON.parse(run.headRef) as { dir: string; branch: string | null };
+    try {
+      return (await runFile("git", ["-C", dir, "rev-parse", "--verify", "-q", branch ? `refs/heads/${branch}` : "HEAD"], 15_000)).trim() || null;
+    } catch {
+      return null;
+    }
+  }
+  return run.workspaceId ? gitHeadOf(paseo, run.workspaceId) : null;
+}
 
 export async function gitHeadOf(paseo: PaseoApi, workspaceId: string): Promise<string | null> {
   const ws = await workspaceDirectory(paseo, workspaceId);
@@ -231,25 +254,9 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       return;
     }
     case "notify": {
-      if (!state.once(action.onceKey)) return false;
-      if (!config.notifyCommand) {
-        journal(`Уведомление (нет notifyCommand): ${action.message}`, undefined, { type: "notify" });
-        return false;
-      }
-      const [command, ...args] = config.notifyCommand.map((part) => part.replaceAll("{taskKey}", action.taskKey).replaceAll("{message}", action.message));
-      try {
-        if (ctx.runCommand) await ctx.runCommand(command!, args);
-        else await runFile(command!, args);
-      } catch (error) {
-        // paseo-telegram exit 3: the message is queued and goes out by itself (PLG-3).
-        if ((error as { exitCode?: number | null }).exitCode === NOTIFY_QUEUED) {
-          journal(`Уведомление в очереди (${action.taskKey}): уйдёт само, когда Telegram доступен.`, undefined, { type: "notify" });
-          return false;
-        }
-        journal(`Уведомление не ушло (${action.taskKey}): ${(error as Error).message}`, `notify-failed:${chain.id}:${today}:${action.taskKey}`, { type: "error" });
-        return false;
-      }
-      return;
+      // Queued; flushOutbox (after the pass) batches and sends (§19d).
+      const added = putNotice(store.db, { key: action.onceKey, chainId: chain.id, taskKey: action.taskKey, channel: action.channel ?? "decision", text: action.message, holdMinutes: action.holdMinutes }, ctx.now);
+      return added ? undefined : false;
     }
     case "setStatus": {
       const current = task(action.taskId);
@@ -324,8 +331,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       if (!current) return;
       if (!preset) throw new Error(`заготовка «${action.presetName}» не найдена`);
       const ws = action.executorWorkspaceId ? await workspaceDirectory(paseo, action.executorWorkspaceId) : null;
-      const headBefore = action.executorWorkspaceId && ws?.directory ? await gitHeadOf(paseo, action.executorWorkspaceId) : null;
-      const run = state.insertRun({ chainId: chain.id, role: "reviewer", taskId: current.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, headBefore });
+      const headAt = ws?.directory ? await executorHeadRef(ws.directory) : null;
+      const run = state.insertRun({ chainId: chain.id, role: "reviewer", taskId: current.id, presetName: preset.name, provider: preset.providerId, attempt: action.attempt, headBefore: headAt?.head ?? null, headRef: headAt?.ref ?? null });
       // The reviewer gets its own temporary copy of the executor's work (§14.1).
       let copy: ReviewCopy | null = null;
       const source = ws?.directory ?? null;
@@ -441,8 +448,8 @@ async function perform(action: Exclude<Action, { kind: "journal" | "summary" }>,
       }
       if (!action.archiveOwnWorkspace || !action.workspaceId) return;
       // Another agent still in it, or a task thread of another task: keep it.
-      const othersLive = [...snapshot.live.values()].some((a) => a.workspaceId === action.workspaceId && a.id !== action.agentId);
-      if (othersLive) return;
+      const others = (await liveAgentsIn(paseo, action.workspaceId)) ?? [...snapshot.live.values()].filter((a) => a.workspaceId === action.workspaceId);
+      if (others.some((a) => a.id !== action.agentId)) return;
       const ws = await workspaceDirectory(paseo, action.workspaceId);
       if (!ws || ws.archived) return;
       if (!ws.kind || !LOCAL_WORKSPACE_KINDS.has(ws.kind)) {
@@ -488,8 +495,14 @@ async function archiveCard(action: Extract<Action, { kind: "archiveCard" }>, ctx
       state.once(doneKey);
       continue;
     }
-    const inside = [...snapshot.live.values()].filter((a) => a.workspaceId === workspaceId);
+    // Fresh list right before archiving: anyone alive in it who is not this card's idle agent keeps it.
+    const inside = (await liveAgentsIn(paseo, workspaceId)) ?? [...snapshot.live.values()].filter((a) => a.workspaceId === workspaceId);
     if (inside.some((a) => WORKING_STATUSES.has(a.status) || a.pendingPermissionIds.length > 0)) continue;
+    const strangers = inside.filter((a) => !action.agentIds.includes(a.id));
+    if (strangers.length > 0) {
+      journal(`Рабочее место ${workspaceId} не архивировано: в нём есть агент не этой карточки (${strangers.map((a) => a.id.slice(0, 8)).join(", ")}).`, `ws-strangers:${workspaceId}`, { type: "archive", taskId: action.taskId });
+      continue;
+    }
     if (!ws.kind || !LOCAL_WORKSPACE_KINDS.has(ws.kind)) {
       journal(`Рабочее место ${workspaceId} (${ws.kind ?? "?"}) не архивировано: worktree архивируется после проверки ветки (этап 3).`, `ws-skip:${workspaceId}`, { type: "archive", taskId: action.taskId });
       state.once(doneKey);
@@ -505,6 +518,15 @@ async function archiveCard(action: Extract<Action, { kind: "archiveCard" }>, ctx
     archived = true;
   }
   return archived;
+}
+
+// Agents not archived in a workspace, read now (null: the list could not be read).
+async function liveAgentsIn(paseo: PaseoApi, workspaceId: string) {
+  try {
+    return [...(await loadLiveAgents(paseo)).values()].filter((a) => a.workspaceId === workspaceId);
+  } catch {
+    return null;
+  }
 }
 
 function startedPreset(store: TasksApiStore, taskId: string, threadId: string): Preset | undefined {
