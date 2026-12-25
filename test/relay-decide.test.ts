@@ -802,12 +802,12 @@ describe("relay: one board for every project (owner 2026-12-26)", () => {
 });
 
 describe("relay: the owner's labels keep agents away (owner-zones)", () => {
-  it("77: In Review or Todo with nik (owner) or question gets no agent", () => {
-    const cfg = config({}, { labels: { owner: "nik" } });
+  it("77: In Review or Todo with owner or question gets no agent", () => {
+    const cfg = config();
     const tasks = [
-      task("PLG-5", { status: "in_review", labels: ["nik"] }),
+      task("PLG-5", { status: "in_review", labels: ["owner"] }),
       task("PLG-6", { status: "in_review", labels: ["question"] }),
-      task("PLG-7", { status: "todo", labels: ["nik"] }),
+      task("PLG-7", { status: "todo", labels: ["owner"] }),
       task("PLG-8", { status: "in_review" }),
     ];
     expect(buildQueue(snap({ cfg, tasks })).map((i) => i.task.key)).toEqual(["PLG-8"]);

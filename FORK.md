@@ -22,6 +22,8 @@ Its tables (`relay_runs`, `relay_chain_state`, `relay_once`, `relay_resume`, and
 `MIGRATIONS` and `FORK_COLUMNS`; a column added later to an own table gets its own `ALTER TABLE`
 there. Every relay launch takes its preset from `server/relay/choose.ts` (`choosePreset`), the
 one place to change when presets become per role with provider by quota (design §19a).
+relay.json `version: 2` is one board for every project (`server/relay/config.ts` reads it into one chain,
+`server/relay/board.ts` resolves the projects on each pass); `version: 1` chains are still read.
 Pause, resume and status live in `server/relay/control.ts` (pause state in `relay_chain_state`,
 relay.json `paused` is only the default). It watches task changes by wrapping methods of the `domain` object at start-up
 (`watchDomain`), so `server/domain.ts` is not edited.

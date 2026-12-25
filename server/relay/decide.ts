@@ -666,7 +666,7 @@ export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<st
     if (!chain.projects.some((p) => p.toUpperCase() === task.prefix.toUpperCase())) continue;
     if (has(task, "epic")) continue; // epics get a lead in stage 4
     if (task.status === "in_review") {
-      // Owner's attention is the labels approve, nik (owner) and question (owner-zones).
+      // Owner's attention is the labels approve, owner and question (owner-zones).
       if (has(task, "approve") || has(task, "owner") || has(task, "question") || options.awaitingOwner?.has(task.id) || reviewed(task)) continue;
       if (runsToday(task.id, "reviewer") >= chain.limits.runsPerTaskPerDay) continue;
       items.push({ task, kind: "reviewer", group: 2, resume: null });
