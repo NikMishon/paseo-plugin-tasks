@@ -1159,3 +1159,91 @@ describe("relay: «KEY: да» from a batched message (PLG-2 review round 1, def
     expect(of(actions, "setStatus").find((a) => a.taskId === "t-PLG-5")).toBeUndefined();
   });
 });
+
+describe("relay: a provider out of quota is not tried on every task (PLG-36)", () => {
+  const LIMIT = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 6:10 AM.";
+  const cfg = () => config({ concurrency: 5 }, { maxAgents: 6 });
+  const inReview = (key: string) =>
+    task(key, { status: "in_review", comments: [comment({ kind: "system", body: "Status changed to In Review by agent (a-x)", createdAt: iso(60 * MIN) })] });
+  const exec = (key: string) => run({ role: "executor", taskId: `t-${key}`, startedAt: iso(90 * MIN), endedAt: iso(61 * MIN), outcome: "reported", provider: "claude" });
+  // Codex refused a check `ago` ms ago (ended, in the history).
+  const refused = (key: string, ago: number) =>
+    run({ role: "reviewer", taskId: `t-${key}`, startedAt: iso(ago + 8000), endedAt: iso(ago), lastTurn: "failed", lastTurnAt: iso(ago), outcome: "failed", detail: LIMIT, lastError: LIMIT });
+  const history = (...runs: RelayRun[]) => {
+    const map = new Map<string, RelayRun[]>();
+    for (const r of runs) map.set(r.taskId, [...(map.get(r.taskId) ?? []), r]);
+    return map;
+  };
+  const reviewers = (actions: Action[]) => Object.fromEntries(of(actions, "launchReviewer").map((a) => [a.taskId, a]));
+  const errors = (actions: Action[]) => of(actions, "journal").filter((j) => j.event === "error");
+
+  it("knows a provider's limit message", async () => {
+    const { isProviderLimitError } = await import("../server/relay/provider-limit");
+    expect(isProviderLimitError(LIMIT)).toBe(true);
+    expect(isProviderLimitError("Claude AI usage limit reached|1767000000")).toBe(true);
+    expect(isProviderLimitError("You've hit your limit · resets 5am")).toBe(true);
+    expect(isProviderLimitError("ошибка хода")).toBe(false);
+    expect(isProviderLimitError(null)).toBe(false);
+  });
+
+  it("a check refused by the provider's limit → the next fresh check of another task in the window goes straight to another provider, the reason in the launch", () => {
+    // The refusal is seen in this pass: the open run of PLG-5 failed seconds ago.
+    const open = run({ role: "reviewer", taskId: "t-PLG-5", startedAt: iso(10_000), lastTurn: "failed", lastTurnAt: iso(2000), lastError: LIMIT });
+    const now = decide(snap({ cfg: cfg(), tasks: [inReview("PLG-5"), inReview("PLG-6")], openRuns: [open], taskRuns: history(exec("PLG-5"), exec("PLG-6")) }));
+    expect(of(now, "closeRun")[0]).toMatchObject({ runId: open.id, outcome: "failed" });
+    const launched = reviewers(now);
+    expect(launched["t-PLG-6"]).toMatchObject({ presetName: "Review Claude", attempt: 1 });
+    expect(launched["t-PLG-6"]!.why).toMatch(/«Review Codex» пропущена: у codex лимит провайдера \(отказ в 09:59\), снова пробую после 10:29/);
+    // A later pass, still inside the window: a new task's check also skips Codex.
+    const later = decide(snap({ cfg: cfg(), tasks: [inReview("PLG-7")], taskRuns: history(exec("PLG-7"), refused("PLG-5", 20 * MIN)) }));
+    expect(reviewers(later)["t-PLG-7"]).toMatchObject({ presetName: "Review Claude", why: expect.stringContaining("лимит провайдера") });
+    // Executors and the handoff skip the provider too, when they have a preset of another one.
+    const claudeOut = run({ role: "executor", taskId: "t-PLG-9", provider: "claude", startedAt: iso(6 * MIN), endedAt: iso(5 * MIN), outcome: "failed", detail: "Claude AI usage limit reached" });
+    const devRun = decide(snap({ cfg: cfg(), tasks: [task("PLG-8")], taskRuns: history(claudeOut) }));
+    expect(of(devRun, "launchExecutor")[0]).toMatchObject({ presetName: "Dev B", why: expect.stringContaining("«Dev» пропущена") });
+  });
+
+  it("the window is over → one probe of the provider; while it runs others skip it; after a working run the order is as before", () => {
+    const old = refused("PLG-5", 31 * MIN);
+    const probe = decide(snap({ cfg: cfg(), tasks: [inReview("PLG-6"), inReview("PLG-7")], taskRuns: history(old, exec("PLG-6"), exec("PLG-7")) }));
+    const launched = reviewers(probe);
+    expect(launched["t-PLG-6"]).toMatchObject({ presetName: "Review Codex", why: expect.stringContaining("проба codex после лимита провайдера") });
+    expect(launched["t-PLG-7"]).toMatchObject({ presetName: "Review Claude", why: expect.stringContaining("идёт проба") }); // one probe, not two
+    // The probe started 30 s ago and has not answered yet: a new check still skips Codex.
+    const probing = run({ role: "reviewer", taskId: "t-PLG-6", startedAt: iso(30_000) });
+    const live = new Map([[probing.agentId!, agent(probing.agentId!, "running", { provider: "codex" })]]);
+    const waiting = decide(snap({ cfg: cfg(), tasks: [inReview("PLG-6"), inReview("PLG-8")], openRuns: [probing], live, taskRuns: history(old, exec("PLG-6"), exec("PLG-8")) }));
+    expect(reviewers(waiting)["t-PLG-8"]).toMatchObject({ presetName: "Review Claude" });
+    // The probe worked (a turn done): Codex is first again, with the usual reason.
+    const worked = { ...probing, turns: 1, lastTurn: "completed" as const, lastTurnAt: iso(10_000) };
+    const back = decide(snap({ cfg: cfg(), tasks: [inReview("PLG-6"), inReview("PLG-8")], openRuns: [worked], live, taskRuns: history(old, exec("PLG-6"), exec("PLG-8")) }));
+    expect(reviewers(back)["t-PLG-8"]).toMatchObject({ presetName: "Review Codex", why: "другой провайдер, чем у исполнителя (claude)" });
+    // And once the probe check is over (accepted), too.
+    const accepted = { ...probing, endedAt: iso(5000), outcome: "accepted" as const, turns: 1 };
+    const after = decide(snap({ cfg: cfg(), tasks: [inReview("PLG-8")], taskRuns: history(old, accepted, exec("PLG-8")) }));
+    expect(reviewers(after)["t-PLG-8"]).toMatchObject({ presetName: "Review Codex" });
+    // The probe was refused again: a new window from that refusal.
+    const again = refused("PLG-6", MIN);
+    const closedAgain = decide(snap({ cfg: cfg(), tasks: [inReview("PLG-8")], taskRuns: history(old, again, exec("PLG-8")) }));
+    expect(reviewers(closedAgain)["t-PLG-8"]).toMatchObject({ presetName: "Review Claude" });
+    // A refusal older than six hours is forgotten: no probe, the usual reason.
+    const ancient = decide(snap({ cfg: cfg(), tasks: [inReview("PLG-8")], taskRuns: history(refused("PLG-5", 7 * 60 * MIN), exec("PLG-8")) }));
+    expect(reviewers(ancient)["t-PLG-8"]).toMatchObject({ presetName: "Review Codex", why: "другой провайдер, чем у исполнителя (claude)" });
+  });
+
+  it("a series of refusals of one provider inside the window → one error in the feed, not one per task", () => {
+    const failing = (key: string) => run({ role: "reviewer", taskId: `t-${key}`, startedAt: iso(10_000), lastTurn: "failed", lastTurnAt: iso(2000), lastError: LIMIT });
+    // Two checks launched before the first refusal fail in the same pass.
+    const both = decide(snap({ cfg: cfg(), tasks: [inReview("PLG-5"), inReview("PLG-6")], openRuns: [failing("PLG-5"), failing("PLG-6")] }));
+    expect(errors(both)).toHaveLength(1);
+    expect(errors(both)[0]!.text).toMatch(/^Провайдер codex: лимит провайдера/);
+    expect(of(both, "journal").filter((j) => j.text.includes("проверка не удалась")).map((j) => j.event)).toEqual(["note", "note"]);
+    // One more refusal in a later pass, inside the window: a note, no second error.
+    const next = decide(snap({ cfg: cfg(), tasks: [inReview("PLG-7")], openRuns: [failing("PLG-7")], taskRuns: history(refused("PLG-5", 5 * MIN), refused("PLG-6", 5 * MIN)) }));
+    expect(errors(next)).toHaveLength(0);
+    expect(of(next, "journal").find((j) => j.text.includes("PLG-7: проверка не удалась"))?.event).toBe("note");
+    // Other failures of a check stay errors.
+    const other = run({ role: "reviewer", taskId: "t-PLG-5", startedAt: iso(10_000), lastTurn: "failed", lastTurnAt: iso(2000), lastError: "ошибка хода" });
+    expect(errors(decide(snap({ cfg: cfg(), tasks: [inReview("PLG-5")], openRuns: [other] }))).map((j) => j.text)).toEqual(["PLG-5: проверка не удалась (ошибка хода)."]);
+  });
+});

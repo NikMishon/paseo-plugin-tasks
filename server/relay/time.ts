@@ -34,3 +34,9 @@ export function inWorkHours(now: number, hours: WorkHours | null): boolean {
   // A window like 22:00–06:00 wraps past midnight.
   return from <= to ? minutes >= from && minutes < to : minutes >= from || minutes < to;
 }
+
+// Wall clock HH:MM in the chain's time zone, for feed lines.
+export function clock(at: number | string, timeZone = "UTC"): string {
+  const p = parts(typeof at === "string" ? Date.parse(at) : at, timeZone);
+  return `${p.hour}:${p.minute}`;
+}
