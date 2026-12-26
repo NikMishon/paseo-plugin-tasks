@@ -820,6 +820,91 @@ describe("relay: fewer handoff launches (PLG-30)", () => {
     expect(of(actions, "journal").some((j) => j.text.startsWith("Передающий не нужен: его выбор PLG-5"))).toBe(true);
   });
 
+  // Engineer's measurement 26.12 02:06 (23:24–23:27): the handoff answered «Первой: нет», Backlog and
+  // Todo did not change, yet every report and the refill «0 из 3» woke it again — five times in four minutes.
+  describe("after «Первой: нет» on an unchanged board", () => {
+    // Todo is empty of ready work (PLG-5 waits for the owner), PLG-7 stays in Backlog (the handoff
+    // did not move it), PLG-3 and PLG-4 are at work.
+    const quietBoard = () => [
+      task("PLG-3", { status: "in_progress" }),
+      task("PLG-4", { status: "in_progress" }),
+      task("PLG-5", { labels: ["owner"] }),
+      task("PLG-7", { status: "backlog" }),
+    ];
+    const answerNone = (tasks: TaskView[]) => {
+      const h = run({ role: "handoff", taskId: "t-PLG-1", startedAt: iso(2 * MIN), lastTurn: "completed", lastMessage: "Первой: нет — в Backlog нечего переносить" });
+      const actions = decide(snap({ tasks, openRuns: [h], live: new Map([[h.agentId!, agent(h.agentId!, "idle")]]) }));
+      const patch = Object.assign({}, ...of(actions, "chainState").map((a) => a.patch)) as Partial<ChainSnapshot["state"]>;
+      return { h, patch };
+    };
+    const report = (key: string, suggestion = "нет") =>
+      run({ id: `r-${key}`, role: "executor", taskId: `t-${key}`, endedAt: iso(MIN), outcome: "reported", suggestion });
+    const after = (tasks: TaskView[], extra: Partial<Parameters<typeof snap>[0]> = {}) => {
+      const { h, patch } = answerNone(quietBoard());
+      return snap({
+        tasks,
+        taskRuns: new Map([["t-PLG-1", [{ ...h, endedAt: iso(MIN), outcome: "choice" as const, suggestion: "нет" }]]]),
+        state: stateWith({ firstTaskId: null, refillSeen: patch.refillSeen ?? null, quietSeen: patch.quietSeen ?? null }),
+        ...extra,
+      });
+    };
+    // Reports of PLG-3 and PLG-4 — they are In Review now; Todo and Backlog are as the handoff left them.
+    const reviewed = () => quietBoard().map((t) => (t.key === "PLG-3" || t.key === "PLG-4" ? { ...t, status: "in_review" as const } : t));
+
+    it("the answer records the board it saw as the quiet baseline", () => {
+      const { patch } = answerNone(quietBoard());
+      expect(patch.firstTaskId).toBeNull();
+      expect(patch.quietSeen).toBeTruthy();
+      // A named first task clears it.
+      const h = run({ role: "handoff", taskId: "t-PLG-1", lastTurn: "completed", lastMessage: "Первой: PLG-6 — готова" });
+      const named = decide(snap({ tasks: [...quietBoard(), task("PLG-6")], openRuns: [h], live: new Map([[h.agentId!, agent(h.agentId!, "idle")]]) }));
+      expect(of(named, "chainState").find((a) => "quietSeen" in a.patch)!.patch.quietSeen).toBeNull();
+    });
+
+    it("several reports in a row and the refill «0 из 3» do not wake the handoff again", () => {
+      // Refill alone: Todo has 0 ready of 3, Backlog has PLG-7 — the handoff already said «нет» to it.
+      expect(of(decide(after(quietBoard())), "launchHandoff")).toHaveLength(0);
+      // Report after report (23:24 DST-3 and DST-24, 23:24 DST-2, 23:25 PRO-72, 23:27 DST-26).
+      for (const reports of [[report("PLG-3")], [report("PLG-3"), report("PLG-4")]]) {
+        const actions = decide(after(reviewed(), { unhandedReports: reports }));
+        expect(of(actions, "launchHandoff")).toHaveLength(0);
+        expect(of(actions, "journal").find((j) => j.text.startsWith("Передающий не нужен: он ответил «Первой: нет»"))).toMatchObject({ event: "note" });
+        // The reviewers still go: the queue runs by code.
+        expect(of(actions, "launchReviewer").length).toBeGreaterThan(0);
+      }
+      // Even when the refill would be due by time.
+      const late = after(quietBoard(), { taskRuns: new Map([["t-PLG-1", [run({ role: "handoff", taskId: "t-PLG-1", startedAt: iso(60 * MIN), endedAt: iso(59 * MIN), outcome: "choice", suggestion: "нет" })]]]) });
+      expect(of(decide(late), "launchHandoff")).toHaveLength(0);
+    });
+
+    it("a change in Backlog or Todo, or a report suggesting a ready Todo task, wakes it", () => {
+      const reports = [report("PLG-3")];
+      const wakes = (tasks: TaskView[], r = reports) => of(decide(after(tasks, { unhandedReports: r })), "launchHandoff");
+      // A new Backlog task.
+      expect(wakes([...reviewed(), task("PLG-8", { status: "backlog" })])).toHaveLength(1);
+      // A Backlog task gone (moved to Todo by hand).
+      expect(wakes(reviewed().map((t) => (t.key === "PLG-7" ? { ...t, status: "todo" as const } : t)))).toHaveLength(1);
+      // Todo changed: a task returned from review, or the owner label taken off.
+      expect(wakes([...reviewed(), task("PLG-9", { labels: ["rework"] })])).toHaveLength(1);
+      expect(wakes(reviewed().map((t) => (t.key === "PLG-5" ? { ...t, labels: [] } : t)))).toHaveLength(1);
+      // The refill alone wakes it too once the board changed (an empty Todo at once).
+      expect(of(decide(after([...quietBoard(), task("PLG-8", { status: "backlog" })])), "launchHandoff")[0]).toMatchObject({ refill: { todo: 0, min: 3 } });
+      // A report suggesting a ready Todo task — on a board where one is there (added by hand, so the
+      // board changed as well) and on the same board with a ready task the handoff did not name.
+      const withReady = [...quietBoard(), task("PLG-6")];
+      const { h, patch } = answerNone(withReady);
+      const base = {
+        taskRuns: new Map([["t-PLG-1", [{ ...h, endedAt: iso(MIN), outcome: "choice" as const, suggestion: "нет" }]]]),
+        state: stateWith({ firstTaskId: null, refillSeen: patch.refillSeen ?? null, quietSeen: patch.quietSeen ?? null }),
+      };
+      const readyReviewed = withReady.map((t) => (t.key === "PLG-3" ? { ...t, status: "in_review" as const } : t));
+      expect(of(decide(snap({ ...base, tasks: readyReviewed, unhandedReports: [report("PLG-3")] })), "launchHandoff")).toHaveLength(0);
+      expect(of(decide(snap({ ...base, tasks: readyReviewed, unhandedReports: [report("PLG-3", "PLG-6 — готова")] })), "launchHandoff")).toHaveLength(1);
+      // Suggesting a task that is not ready changes nothing.
+      expect(of(decide(snap({ ...base, tasks: readyReviewed, unhandedReports: [report("PLG-3", "PLG-5 — ждёт владельца")] })), "launchHandoff")).toHaveLength(0);
+    });
+  });
+
   it("the handoff is told its waiting choice and that In Progress is not a choice", () => {
     const text = handoffInstructions({ chain: "factory", skill: "relay-handoff", planFile: null, projects: ["PLG"], limits: "", board: [], reports: [], queue: [], journal: [], pendingFirst: "PLG-5" });
     expect(text).toContain("Прошлый выбор PLG-5 ещё ждёт запуска");

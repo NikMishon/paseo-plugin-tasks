@@ -330,7 +330,9 @@ export function decide(s: ChainSnapshot): Action[] {
       handoffDone(run, lastOwn);
       if (choice.key === null) {
         journal(`Передающий: первой нет${choice.why ? ` — ${choice.why}` : ""}.`, undefined, "choice", undefined, run.agentId ?? undefined);
-        actions.push({ kind: "chainState", patch: { firstTaskId: null } });
+        // What it saw (after its own moves) is the quiet baseline: until Backlog or Todo changes,
+        // reports and refill do not wake it to say «нет» again (PLG-30).
+        actions.push({ kind: "chainState", patch: { firstTaskId: null, quietSeen: quietFingerprint } });
       } else {
         const task = byKey.get(choice.key);
         const problem = !task
@@ -350,10 +352,10 @@ export function decide(s: ChainSnapshot): Action[] {
                     : null;
         if (problem) {
           journal(`Передающий выбрал ${choice.key}, выбор не подходит: ${problem}. Очередь идёт по коду.`, undefined, "choice", task?.id, run.agentId ?? undefined);
-          actions.push({ kind: "chainState", patch: { firstTaskId: null } });
+          actions.push({ kind: "chainState", patch: { firstTaskId: null, quietSeen: null } });
         } else {
           journal(`Передающий: первой ${choice.key}${choice.why ? ` — ${choice.why}` : ""}.`, undefined, "choice", task!.id, run.agentId ?? undefined);
-          actions.push({ kind: "chainState", patch: { firstTaskId: task!.id } });
+          actions.push({ kind: "chainState", patch: { firstTaskId: task!.id, quietSeen: null } });
         }
       }
       close(run, "choice", { suggestion: choice.key ?? "нет", reportCommentId: lastOwn?.id ?? null });
@@ -410,6 +412,12 @@ export function decide(s: ChainSnapshot): Action[] {
   const backlog = tasks.filter((t) => inChain(t) && t.status === "backlog" && !has(t, "later"));
   const refillWanted = chain.todoMin > 0 && readyTodo < chain.todoMin && backlog.length > 0;
   const refillFingerprint = `${chain.todoMin}|${readyTodo}|${backlog.map((t) => t.id).sort().join(",")}`;
+  // Which tasks are in Todo (and whether each is ready) and in Backlog: a handoff that answered
+  // «Первой: нет» would answer the same until this changes (PLG-30).
+  const quietFingerprint = [
+    tasks.filter((t) => inChain(t) && t.status === "todo").map((t) => `${t.id}${isReadyTodo(t) ? "" : "~"}`).sort().join(","),
+    backlog.map((t) => t.id).sort().join(","),
+  ].join("|");
   let refillSeen = s.state.refillSeen;
   const refillAsk = () => (refillWanted ? { todo: readyTodo, min: chain.todoMin } : null);
   // A handoff ended: what it saw is now the refill baseline; its Backlog picks go to the feed.
@@ -535,25 +543,28 @@ export function decide(s: ChainSnapshot): Action[] {
     const suggested = key ? byKey.get(key) : undefined;
     return Boolean(suggested && suggested.id !== pendingFirst?.id && launchable(suggested));
   };
-  const reportsNeed = s.unhandedReports.length > 0 && (!pendingFirst || s.unhandedReports.some(suggestsOther));
+  // The last handoff answered «Первой: нет» and Backlog and Todo are as it left them: asked again,
+  // it would say the same. Reports wait for the next handoff unless one suggests a ready Todo task.
+  const quiet = !pendingFirst && s.state.firstTaskId === null && Boolean(s.state.quietSeen) && s.state.quietSeen === quietFingerprint;
+  const reportsNeed = s.unhandedReports.length > 0 && ((!pendingFirst && !quiet) || s.unhandedReports.some(suggestsOther));
   if (s.unhandedReports.length > 0 && !reportsNeed) {
     const keys = s.unhandedReports.map((r) => byId.get(r.taskId)?.key ?? r.taskId);
-    journal(
-      `Передающий не нужен: его выбор ${pendingFirst!.key} ещё ждёт запуска. Отчёты ${keys.join(", ")} прочитает следующий.`,
-      `handoff-held:${pendingFirst!.id}:${s.unhandedReports.map((r) => r.id).join(",")}`,
-      "note",
-      pendingFirst!.id,
-    );
+    const ids = s.unhandedReports.map((r) => r.id).join(",");
+    if (pendingFirst) {
+      journal(`Передающий не нужен: его выбор ${pendingFirst.key} ещё ждёт запуска. Отчёты ${keys.join(", ")} прочитает следующий.`, `handoff-held:${pendingFirst.id}:${ids}`, "note", pendingFirst.id);
+    } else {
+      journal(`Передающий не нужен: он ответил «Первой: нет», Backlog и Todo с тех пор не менялись. Отчёты ${keys.join(", ")} прочитает следующий.`, `handoff-quiet:${ids}`, "note");
+    }
   }
-  // Refill alone: an executor at work brings the handoff with its report (refill goes along),
-  // a waiting choice means the queue has work; otherwise not more often than refillEveryMinutes.
-  // An empty Todo is refilled at once.
   const executorAtWork = s.openRuns.some((r) => r.role === "executor");
   const lastHandoffAt = [...(s.taskRuns.get(home.id) ?? []), ...s.openRuns]
     .filter((r) => r.role === "handoff")
     .reduce((latest, r) => Math.max(latest, Date.parse(r.startedAt)), 0);
+  // Refill alone: an executor at work brings the handoff with its report (refill goes along),
+  // a waiting choice means the queue has work; otherwise not more often than refillEveryMinutes.
+  // An empty Todo is refilled at once — unless the handoff already answered «нет» to this very board.
   const refillAlone =
-    refillNeeded && (readyTodo === 0 || (!pendingFirst && !executorAtWork && now - lastHandoffAt >= chain.refillEveryMinutes * MINUTE));
+    refillNeeded && !quiet && (readyTodo === 0 || (!pendingFirst && !executorAtWork && now - lastHandoffAt >= chain.refillEveryMinutes * MINUTE));
   const handoffNeeded = reportsNeed || planChanged || refillAlone || handoffRetryOf !== null || inbox.length > 0 || replies.length > 0;
   const blocked = new Set<"paused" | "hours" | "launches" | "maxAgents">();
   let launched = 0;

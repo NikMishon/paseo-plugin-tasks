@@ -60,6 +60,9 @@ export interface ChainState {
   lastJournal: string | null;
   // Todo/Backlog fingerprint the last handoff saw, so a refill wakes it once (§19b).
   refillSeen: string | null;
+  // Todo/Backlog fingerprint when the last handoff answered «Первой: нет» (PLG-30): until the board
+  // changes, reports and refill do not wake it again. null: its last answer named a task.
+  quietSeen?: string | null;
   // Newest owner comment already handed to a handoff (owner replies wake the chain).
   ownerSeen: string | null;
   // Pause from the button or `paseo-tasks relay pause` (null: relay.json decides).
@@ -239,6 +242,7 @@ export function initRelaySchema(db: PluginDatabase): void {
   if (!columns.includes("paused_at")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN paused_at TEXT");
   if (!columns.includes("paused_by")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN paused_by TEXT");
   if (!columns.includes("owner_seen")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN owner_seen TEXT");
+  if (!columns.includes("quiet_seen")) db.exec("ALTER TABLE relay_chain_state ADD COLUMN quiet_seen TEXT");
   const runColumns = db.prepare<[], { name: string }>("PRAGMA table_info(relay_runs)").all().map((c) => c.name);
   if (!runColumns.includes("review_copy")) db.exec("ALTER TABLE relay_runs ADD COLUMN review_copy TEXT");
   if (!runColumns.includes("head_ref")) db.exec("ALTER TABLE relay_runs ADD COLUMN head_ref TEXT");
@@ -364,7 +368,7 @@ export function createRelayState(db: PluginDatabase) {
   function getChainState(chainId: string): ChainState {
     db.prepare("INSERT OR IGNORE INTO relay_chain_state (chain_id) VALUES (?)").run(chainId);
     const row = db
-      .prepare<[string], { chain_id: string; asleep_since: string | null; first_task_id: string | null; plan_mtime_seen: number | null; last_journal: string | null; refill_seen: string | null; paused: number | null; paused_at: string | null; paused_by: string | null; owner_seen: string | null }>(
+      .prepare<[string], { chain_id: string; asleep_since: string | null; first_task_id: string | null; plan_mtime_seen: number | null; last_journal: string | null; refill_seen: string | null; quiet_seen: string | null; paused: number | null; paused_at: string | null; paused_by: string | null; owner_seen: string | null }>(
         "SELECT * FROM relay_chain_state WHERE chain_id = ?",
       )
       .get(chainId)!;
@@ -375,6 +379,7 @@ export function createRelayState(db: PluginDatabase) {
       planMtimeSeen: row.plan_mtime_seen,
       lastJournal: row.last_journal,
       refillSeen: row.refill_seen,
+      quietSeen: row.quiet_seen ?? null,
       ownerSeen: row.owner_seen ?? null,
       paused: row.paused === null || row.paused === undefined ? null : row.paused !== 0,
       pausedAt: row.paused_at ?? null,
@@ -390,6 +395,7 @@ export function createRelayState(db: PluginDatabase) {
       planMtimeSeen: "plan_mtime_seen",
       lastJournal: "last_journal",
       refillSeen: "refill_seen",
+      quietSeen: "quiet_seen",
       ownerSeen: "owner_seen",
       paused: "paused",
       pausedAt: "paused_at",
