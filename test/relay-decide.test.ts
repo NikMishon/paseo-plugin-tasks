@@ -1247,3 +1247,54 @@ describe("relay: a provider out of quota is not tried on every task (PLG-36)", (
     expect(errors(decide(snap({ cfg: cfg(), tasks: [inReview("PLG-5")], openRuns: [other] }))).map((j) => j.text)).toEqual(["PLG-5: проверка не удалась (ошибка хода)."]);
   });
 });
+
+describe("relay: the owner's decision carried out goes to the ordinary check (PLG-39, live PLG-31)", () => {
+  const tg = "**Владелец ответил в Telegram** (основной аккаунт → рабочий аккаунт, получено плагином Telegram)\n\n> 26.12 03:08: 300 поставь\n\nЭто ответ владельца — равносилен его комментарию в задаче.";
+  const sys = (body: string, createdAt: string) => comment({ kind: "system", authorName: "agent", body, createdAt });
+  // PLG-31: proposal On Hold with approve + question → the owner answers → an agent does it → In Review.
+  const proposal = (patch: { answer?: CommentView | null; review?: CommentView | null; labels?: string[] } = {}) =>
+    task("PLG-31", {
+      status: patch.review === null ? "on_hold" : "in_review",
+      labels: patch.labels ?? ["question", "approve", "task"],
+      comments: [
+        sys("Status changed to On Hold by agent (e07e5f7b)", iso(40 * MIN)),
+        ...(patch.answer === null ? [] : [patch.answer ?? comment({ kind: "user", authorName: "cli", body: tg, createdAt: iso(38 * MIN) })]),
+        comment({ kind: "agent", body: "launchesPerDay 40 → 300, коммит 40a8b00", createdAt: iso(37 * MIN) }),
+        ...(patch.review === null ? [] : [patch.review ?? sys("Status changed to In Review by agent (a2021c2d)", iso(37 * MIN))]),
+      ],
+    });
+
+  it("an agent did the work on the owner's answer → approve and question removed, then the reviewer's queue", () => {
+    const actions = decide(snap({ tasks: [proposal()] }));
+    expect(of(actions, "setStatus")).toEqual([{ kind: "setStatus", taskId: "t-PLG-31", status: undefined, addLabels: undefined, removeLabels: ["approve", "question"] }]);
+    expect(of(actions, "journal").find((j) => j.onceKey?.startsWith("owner-decision-done:"))).toMatchObject({ event: "status", taskId: "t-PLG-31" });
+    // Not in this pass's queue (touched); with the labels gone it is next pass's check.
+    expect(of(actions, "launchReviewer")).toHaveLength(0);
+    const after = proposal({ labels: ["task"] });
+    expect(buildQueue(snap({ tasks: [after] })).map((q) => [q.task.key, q.kind])).toEqual([["PLG-31", "reviewer"]]);
+    expect(of(decide(snap({ tasks: [after] })), "launchReviewer").map((a) => a.taskId)).toEqual(["t-PLG-31"]);
+    // Before: the task waited for the owner forever.
+    expect(buildQueue(snap({ tasks: [proposal()] }))).toHaveLength(0);
+  });
+
+  it("only one label of waiting → only that one is removed; an answer from the app counts too", () => {
+    const app = comment({ kind: "user", authorName: "You", body: "делай второй вариант", createdAt: iso(38 * MIN) });
+    expect(of(decide(snap({ tasks: [proposal({ answer: app, labels: ["question"] })] })), "setStatus")[0]).toMatchObject({ removeLabels: ["question"] });
+  });
+
+  it("still the owner's: no answer, answer after the move, moved by the owner, still On Hold, acceptance by the reviewer's verdict", () => {
+    const none = (t: TaskView, extra: Partial<ChainSnapshot> = {}) => expect(of(decide(snap({ tasks: [t], ...extra })), "setStatus")).toHaveLength(0);
+    none(proposal({ answer: null }));
+    none(proposal({ answer: comment({ kind: "user", authorName: "cli", body: tg, createdAt: iso(30 * MIN) }) }));
+    none(proposal({ review: sys("Status changed to In Review by You", iso(37 * MIN)) }));
+    none(proposal({ review: null }));
+    // In Review → In Review + approve by the reviewer's verdict: the owner's acceptance code reads it.
+    const accepting = task("PLG-31", {
+      status: "in_review",
+      labels: ["approve"],
+      comments: [sys("Status changed to In Review by agent (x)", iso(30 * MIN))],
+    });
+    const verdict = run({ role: "reviewer", taskId: "t-PLG-31", startedAt: iso(25 * MIN), endedAt: iso(20 * MIN), outcome: "owner" });
+    none(accepting, { taskRuns: new Map([["t-PLG-31", [verdict]]]) });
+  });
+});

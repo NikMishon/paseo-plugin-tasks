@@ -40,6 +40,17 @@ export function lastStatusChange(task: TaskView, status?: TaskStatus): { status:
   return null;
 }
 
+// Every status change of the task, oldest first (the system comments).
+function statusChanges(task: TaskView): { status: TaskStatus; author: string; at: string }[] {
+  const out: { status: TaskStatus; author: string; at: string }[] = [];
+  for (const comment of task.comments) {
+    if (comment.kind !== "system") continue;
+    const one = lastStatusChange({ ...task, comments: [comment] });
+    if (one) out.push(one);
+  }
+  return out;
+}
+
 export function inReviewSince(task: TaskView): string {
   return lastStatusChange(task, "in_review")?.at ?? task.createdAt;
 }
@@ -503,6 +514,29 @@ export function decide(s: ChainSnapshot): Action[] {
       setStatus(task, { status: "done", remove: ["rework"] });
       journal(`${task.key}: владелец снял approve — принято.`);
     }
+  }
+
+  // ── Owner's decision carried out (PLG-39) ────────────────────────────
+  // The task waited on the owner (On Hold), he answered, then an agent did the work and moved it
+  // to In Review: the owner has nothing left to decide there, it goes to the ordinary check.
+  // The labels of waiting (approve, question) would hide it from the reviewer for good.
+  // An agent that needs the owner again puts the task On Hold (relay-executor), not In Review.
+  for (const task of tasks) {
+    if (task.status !== "in_review" || touched.has(task.id) || awaitingOwner.has(task.id) || !inChain(task)) continue;
+    if (!has(task, "approve") && !has(task, "question")) continue;
+    const changes = statusChanges(task);
+    const [held, review] = changes.slice(-2);
+    if (!held || !review || held.status !== "on_hold" || review.status !== "in_review" || !review.author.startsWith("agent")) continue;
+    const answer = ownerAnswers(s.tasks, task, held.at).filter((a) => a.comment.createdAt < review.at).at(-1);
+    if (!answer) continue;
+    const waiting = (["approve", "question"] as const).filter((key) => has(task, key));
+    setStatus(task, { remove: [...waiting] });
+    journal(
+      `${task.key}: ответ владельца выполнен, задача на обычную проверку — сняты метки ${waiting.join(", ")}.`,
+      `owner-decision-done:${task.id}:${review.at}`,
+      "status",
+      task.id,
+    );
   }
 
   // ── Archive a finished card's workspace (owner: archive what is no longer needed) ──
