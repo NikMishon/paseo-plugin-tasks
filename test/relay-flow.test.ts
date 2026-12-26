@@ -425,6 +425,25 @@ describe("relay flow", () => {
     expect([a.id, b.id].every((id) => relay!.state.listRunsForTask(id).filter((r) => r.role === "reviewer").length === 2)).toBe(true);
   });
 
+  it("PLG-37: the reviewer's daily limit used up → one event in the feed with the key and the reason, not repeated that day; sleep names the task", async () => {
+    const { make } = board();
+    const work = make("Work", "in_review");
+    await writeConfig({ limits: { runsPerTaskPerDay: 1 } });
+    start();
+    await relay!.reconcileNow();
+    const check = fake.created.find((c) => c.prompt.includes("Ты проверяющий"))!;
+    await turnEnds(check.agentId, null, "failed", "ветка исполнителя изменилась");
+    await relay!.reconcileNow(); // the check closed as failed: one real run of one
+    await relay!.reconcileNow();
+    await relay!.reconcileNow();
+    expect(fake.created.filter((c) => c.prompt.includes("Ты проверяющий"))).toHaveLength(1);
+    const deferred = relay!.state.listEvents({ type: "pause" }).filter((e) => e.text.includes("отложена до завтра"));
+    expect(deferred.map((e) => [e.taskKey, e.text])).toEqual([[work.key, `${work.key}: проверка отложена до завтра — запусков проверяющего сегодня 1 из 1.`]]);
+    const sleep = relay!.state.listEvents({ type: "sleep" }).map((e) => e.text);
+    expect(sleep).toContain(`Сон: работы нет до завтра — ${work.key} ждут дневного лимита.`);
+    expect(sleep).not.toContain("Сон: работы нет.");
+  });
+
   it("19d: two launch errors of the executor → Todo, no owner labels, no decision; tried again the next day (PLG-2 review round 1, defect 3)", async () => {
     const { make } = board();
     const work = make("Work");

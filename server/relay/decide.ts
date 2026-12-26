@@ -655,13 +655,22 @@ export function decide(s: ChainSnapshot): Action[] {
   }
 
   // ── Queue ────────────────────────────────────────────────────────────
-  const queue = buildQueue(s, { exclude: new Set([...busy, ...touched]), awaitingOwner }).filter((item) => {
+  // Tasks the queue will not start today (runsPerTaskPerDay, two failures): one event per task
+  // and day with the reason (PLG-37), and the sleep line names them.
+  const deferred: DeferredItem[] = [];
+  const queue = buildQueue(s, { exclude: new Set([...busy, ...touched]), awaitingOwner, deferred }).filter((item) => {
     if (item.kind !== "reviewer" || failedReviews(item.task).length + (failedNow.has(item.task.id) ? 1 : 0) < 2) return true;
     // Two failed checks today: not the owner's acceptance; the check is tried again tomorrow.
+    deferred.push({ task: item.task, kind: "reviewer", reason: "проверка дважды не удалась" });
     journal(`${item.task.key}: проверка дважды не удалась, снова — завтра.`, `review-twice:${item.task.id}:${today}`, "error", item.task.id);
     digest(item.task.key, `${item.task.key} «${item.task.title}»: агентская проверка дважды не удалась, повтор завтра.`, `notify:review-twice:${item.task.id}:${today}`);
     return false;
   });
+  for (const item of deferred) {
+    if (item.reason === "проверка дважды не удалась") continue; // its own event above
+    const what = item.kind === "reviewer" ? "проверка отложена до завтра" : "запуск исполнителя отложен до завтра";
+    journal(`${item.task.key}: ${what} — ${item.reason}.`, `day-limit:${item.task.id}:${today}`, "pause", item.task.id);
+  }
   let firstConsumed = false;
   for (const item of queue) {
     if (paused) {
@@ -769,7 +778,12 @@ export function decide(s: ChainSnapshot): Action[] {
   if (idle && !s.state.asleepSince) {
     const at = new Date(now).toISOString();
     actions.push({ kind: "chainState", patch: { asleepSince: at } });
-    journal("Сон: работы нет.", undefined, "sleep");
+    const waiting = [...new Set(deferred.map((d) => d.task.key))];
+    journal(
+      waiting.length > 0 ? `Сон: работы нет до завтра — ${waiting.join(", ")} ждут дневного лимита.` : "Сон: работы нет.",
+      undefined,
+      "sleep",
+    );
   } else if (!paused && !idle && s.state.asleepSince && (launched > 0 || queue.length > 0 || handoffNeeded)) {
     actions.push({ kind: "chainState", patch: { asleepSince: null } });
     journal("Цепочка проснулась: есть работа.", undefined, "sleep");
@@ -835,32 +849,60 @@ function untriagedInbox(s: ChainSnapshot): TaskView[] {
   return s.tasks.filter((t) => t.prefix.toUpperCase() === inbox && t.status === "todo" && t.id !== s.home?.id && !s.inboxTriaged.has(t.id));
 }
 
+export interface DeferredItem {
+  task: TaskView;
+  kind: "executor" | "reviewer";
+  reason: string;
+}
+
+/**
+ * A run that was no work on its task (PLG-37): the provider refused for its usage limit, or the
+ * launch itself failed. It does not count against runsPerTaskPerDay; the two-failures rules still
+ * see it, so a task is not retried without end.
+ */
+export function wasNoWork(run: RelayRun): boolean {
+  if (isLimitRefusal(run)) return true;
+  return run.outcome === "failed" && (run.detail ?? "").startsWith("запуск не удался");
+}
+
+// Runs of a role on a task today that count against runsPerTaskPerDay.
+function dayRuns(s: ChainSnapshot, taskId: string, role: "executor" | "reviewer"): number {
+  const tz = s.chain.workHours?.timezone ?? "UTC";
+  const today = dayKey(s.now, tz);
+  return s.runsToday.filter((r) => r.taskId === taskId && r.role === role && dayKey(r.startedAt, tz) === today && !wasNoWork(r)).length;
+}
+
+/** Why the queue will not start a reviewer on this task today (runsPerTaskPerDay), or null. */
+export function reviewerDayLimit(s: ChainSnapshot, taskId: string): string | null {
+  const limit = s.chain.limits.runsPerTaskPerDay;
+  const started = dayRuns(s, taskId, "reviewer");
+  return started >= limit ? `запусков проверяющего сегодня ${started} из ${limit}` : null;
+}
+
 /**
  * Why the queue will not start an executor on this task today, or null: runsPerTaskPerDay is used
  * up, or two executor runs failed today (twoFailures, again tomorrow). One rule for the queue, the
- * handoff's choice and the waiting choice (PLG-30).
+ * handoff's choice and the waiting choice (PLG-30). Refusals and launch errors are not counted
+ * against the limit (wasNoWork), but they are failures.
  */
 export function executorDayLimit(s: ChainSnapshot, taskId: string): string | null {
-  const tz = s.chain.workHours?.timezone ?? "UTC";
-  const today = dayKey(s.now, tz);
   const runs = s.runsToday.filter((r) => r.taskId === taskId && r.role === "executor");
   const limit = s.chain.limits.runsPerTaskPerDay;
-  const started = runs.filter((r) => dayKey(r.startedAt, tz) === today).length;
+  const started = dayRuns(s, taskId, "executor");
   if (started >= limit) return `запусков исполнителя сегодня ${started} из ${limit}`;
   if (runs.filter((r) => r.outcome === "failed").length >= 2) return "два запуска исполнителя сегодня не удались";
   return null;
 }
 
-export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<string>; awaitingOwner?: ReadonlySet<string> } = {}): QueueItem[] {
+export function buildQueue(
+  s: ChainSnapshot,
+  options: { exclude?: ReadonlySet<string>; awaitingOwner?: ReadonlySet<string>; deferred?: DeferredItem[] } = {},
+): QueueItem[] {
   const unsorted = new Set(untriagedInbox(s).map((t) => t.id));
   const { chain, config } = s;
-  const tz = chain.workHours?.timezone ?? "UTC";
-  const today = dayKey(s.now, tz);
   const label = (key: LabelKey) => labelName(config, key);
   const has = (task: TaskView, key: LabelKey) => task.labels.includes(label(key));
   const resumes = new Map(s.resumes.map((r) => [r.taskId, r]));
-  const runsToday = (taskId: string, role: "executor" | "reviewer") =>
-    s.runsToday.filter((r) => r.taskId === taskId && r.role === role && dayKey(r.startedAt, tz) === today).length;
   const reviewed = (task: TaskView) => {
     const since = inReviewSince(task);
     const runs = [...(s.taskRuns.get(task.id) ?? []), ...s.openRuns.filter((r) => r.taskId === task.id)];
@@ -875,12 +917,20 @@ export function buildQueue(s: ChainSnapshot, options: { exclude?: ReadonlySet<st
     if (task.status === "in_review") {
       // Owner's attention is the labels approve, owner and question (owner-zones).
       if (has(task, "approve") || has(task, "owner") || has(task, "question") || options.awaitingOwner?.has(task.id) || reviewed(task)) continue;
-      if (runsToday(task.id, "reviewer") >= chain.limits.runsPerTaskPerDay) continue;
+      const reviewerLimit = reviewerDayLimit(s, task.id);
+      if (reviewerLimit) {
+        options.deferred?.push({ task, kind: "reviewer", reason: reviewerLimit });
+        continue;
+      }
       items.push({ task, kind: "reviewer", group: 2, resume: null });
       continue;
     }
     if (task.status !== "todo" || has(task, "question") || has(task, "owner") || isBlocked(task, has)) continue;
-    if (executorDayLimit(s, task.id)) continue;
+    const executorLimit = executorDayLimit(s, task.id);
+    if (executorLimit) {
+      options.deferred?.push({ task, kind: "executor", reason: executorLimit });
+      continue;
+    }
     const resume = resumes.get(task.id) ?? null;
     const group = has(task, "urgent") ? 1 : resume ? 3 : 4;
     items.push({ task, kind: "executor", group, resume });
