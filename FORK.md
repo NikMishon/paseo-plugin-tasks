@@ -39,7 +39,8 @@ relay.json `paused` is only the default). It watches task changes by wrapping me
 - `server/cli-runner.ts`: `import { runRelayCli } from "./fork/cli";` and one dispatch line
   `if (cmd0 === "relay") return runRelayCli(..., (name) => getFlag(parsed, name))` right after `twoWord` — the
   `paseo-tasks relay pause|resume|status` commands and the event feed `relay event` (agents write
-  `duty`/`improve`/`note` rows: the factory engineer, PLG-26) / `relay events` (read, `--since 24h`)
+  `duty`/`improve`/`note` rows: the factory engineer, PLG-26) / `relay events` (read, `--since 24h`),
+  `relay preset --task KEY` (the executor preset of the task's project, for the Telegram bridge's wake, PLG-39)
   (`server/fork/cli.ts`). Marked `// fork: relay (FORK.md)`.
 
 - `client/screen.tsx`: `import { RelayControl } from "./relay-control";` and

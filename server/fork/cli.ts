@@ -1,6 +1,8 @@
 // Fork CLI commands (FORK.md). Connected from server/cli-runner.ts with one line.
 import type { CliRunResult } from "../cli-runner";
 import type { TasksApiStore } from "../domain";
+import { resolveBoard } from "../relay/board";
+import { choosePreset } from "../relay/choose";
 import { readRelayConfig } from "../relay/config";
 import { relayStatus, setRelayPaused } from "../relay/control";
 import { createRelayState, type EventType, type RelayEvent } from "../relay/state";
@@ -12,7 +14,10 @@ paseo-tasks relay resume [--json]   launches start again
 paseo-tasks relay event --type duty|improve|note --text "…" [--task KEY] [--json]
                                     add a row to the event feed (relay_events) — the factory engineer's duty and review runs
 paseo-tasks relay events [--since 24h|30m|2d|<ISO>] [--type T] [--project P] [--limit N] [--json]
-                                    read the event feed, newest first (default: last 24h, 200 rows)`;
+                                    read the event feed, newest first (default: last 24h, 200 rows)
+paseo-tasks relay preset --task KEY [--json]
+                                    the executor preset of the task's project by relay.json (presets.byProject) —
+                                    for an agent started outside the relay, e.g. on the owner's answer (PLG-39)`;
 
 // Types an agent may write. The relay's own types (launch, verdict, …) are written only by the relay.
 const AGENT_EVENT_TYPES = new Set<EventType>(["duty", "improve", "note"]);
@@ -93,6 +98,24 @@ function listEvents(store: TasksApiStore, flag: Flag, wantJson: boolean): CliRun
   return { exitCode: 0, stdout: events.length ? events.map(formatEvent).join("\n") : `нет событий с ${since}` };
 }
 
+// The executor preset the relay would start on this task (choose.ts, attempt 1). Exit 1: the relay
+// is off, relay.json is broken, or the task's project is not on the relay's board.
+function executorPreset(store: TasksApiStore, flag: Flag, wantJson: boolean): CliRunResult {
+  const key = flag("task")?.trim();
+  if (!key) return fail("relay preset: --task is required");
+  const task = store.tasks.getTaskByKey(key) ?? store.tasks.getTask(key);
+  if (!task) return { exitCode: 1, stdout: "", stderr: `relay preset: no task ${key}` };
+  const loaded = readRelayConfig(store.dataDir);
+  if (loaded.status !== "ok") return { exitCode: 1, stdout: "", stderr: loaded.status === "missing" ? "relay preset: the relay is off (no relay.json)" : `relay preset: ${loaded.error}` };
+  const configured = loaded.config.chains.find((c) => c.enabled) ?? loaded.config.chains[0];
+  if (!configured) return { exitCode: 1, stdout: "", stderr: "relay preset: relay.json has no board" };
+  const { chain } = resolveBoard(store, configured);
+  const prefix = task.key.split("-")[0]!.toUpperCase();
+  const choice = choosePreset({ role: "executor", prefix, attempt: 1 }, { chain, presets: [] });
+  if (typeof choice === "string") return { exitCode: 1, stdout: "", stderr: `relay preset: project ${prefix} is not on the relay's board` };
+  return { exitCode: 0, stdout: wantJson ? JSON.stringify({ task: task.key, preset: choice.presetName, why: choice.why }) : choice.presetName };
+}
+
 export function runRelayCli(
   sub: string | undefined,
   wantJson: boolean,
@@ -102,6 +125,7 @@ export function runRelayCli(
 ): CliRunResult {
   if (sub === "event") return addEvent(store, flag, wantJson, invokingThreadId);
   if (sub === "events") return listEvents(store, flag, wantJson);
+  if (sub === "preset") return executorPreset(store, flag, wantJson);
   const by = invokingThreadId ? `агент ${invokingThreadId}` : "владелец, CLI";
   let status: RelayStatus;
   if (sub === "status") status = relayStatus(store);
