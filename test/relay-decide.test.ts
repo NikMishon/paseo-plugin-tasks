@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import { parseRelayConfig, stripJsonComments, type ChainConfig, type RelayConfig } from "../server/relay/config";
 import { choosePreset } from "../server/relay/choose";
-import { buildQueue, decide, pickReviewPreset } from "../server/relay/decide";
+import { buildQueue, decide, pickReviewPreset, type DeferredItem } from "../server/relay/decide";
 import type { Action, ChainSnapshot, CommentView, LiveAgent, TaskView } from "../server/relay/model";
 import { handoffInstructions, isOwnerYes, ownerAnswerFor, ownerReplyText, parseBacklogPicks, parseFirstChoice, parseSuggestion, parseVerdict, REPORT_REQUEST, VERDICT_REQUEST } from "../server/relay/prompts";
 import type { RelayRun, ResumeRow } from "../server/relay/state";
@@ -1296,5 +1296,90 @@ describe("relay: the owner's decision carried out goes to the ordinary check (PL
     });
     const verdict = run({ role: "reviewer", taskId: "t-PLG-31", startedAt: iso(25 * MIN), endedAt: iso(20 * MIN), outcome: "owner" });
     none(accepting, { taskRuns: new Map([["t-PLG-31", [verdict]]]) });
+  });
+});
+
+describe("relay: the daily limit of a task is said, refusals are not counted (PLG-37, live PLG-2, PLG-28)", () => {
+  const LIMIT = "You’ve hit your usage limit. Upgrade to Pro or try again at 6:10 AM.";
+  const sys = (body: string, createdAt: string) => comment({ kind: "system", authorName: "agent", body, createdAt });
+  const inReview = (key: string) =>
+    task(key, { status: "in_review", comments: [sys("Status changed to In Review by agent (a-x)", iso(30 * MIN))] });
+  const reviewer = (taskId: string, startedAt: string, patch: Partial<RelayRun> = {}) =>
+    run({ role: "reviewer", taskId, startedAt, endedAt: startedAt, outcome: "failed", ...patch });
+
+  it("the reviewer's daily limit used up → one event with the key and the reason, once a day", () => {
+    // PLG-2: three real checks today, the last two failed («ветка исполнителя изменилась»), task still In Review.
+    const t = inReview("PLG-2");
+    const runs = [
+      reviewer(t.id, iso(150 * MIN), { outcome: "returned" }),
+      reviewer(t.id, iso(25 * MIN), { detail: "ветка исполнителя изменилась", provider: "claude", presetName: "Review Claude" }),
+      // An earlier check of this round, still counted by runsPerTaskPerDay.
+      reviewer(t.id, iso(200 * MIN), { outcome: "returned" }),
+    ];
+    const s = snap({ tasks: [t], runsToday: runs, taskRuns: new Map([[t.id, runs]]) });
+    const deferred: DeferredItem[] = [];
+    expect(buildQueue(s, { deferred })).toHaveLength(0);
+    expect(deferred.map((d) => [d.task.key, d.kind, d.reason])).toEqual([["PLG-2", "reviewer", "запусков проверяющего сегодня 3 из 3"]]);
+    const actions = decide(s);
+    expect(of(actions, "launchReviewer")).toHaveLength(0);
+    const events = of(actions, "journal").filter((j) => j.onceKey?.startsWith("day-limit:"));
+    expect(events).toEqual([
+      expect.objectContaining({
+        text: "PLG-2: проверка отложена до завтра — запусков проверяющего сегодня 3 из 3.",
+        onceKey: `day-limit:${t.id}:${dayKey(NOW, "UTC")}`,
+        event: "pause",
+        taskId: t.id,
+      }),
+    ]);
+    // The next pass of the same day gives the same once-key: the feed keeps one line (act, relay_once).
+    expect(of(decide(s), "journal").filter((j) => j.onceKey?.startsWith("day-limit:")).map((j) => j.onceKey)).toEqual([events[0]!.onceKey]);
+  });
+
+  it("an executor's daily limit is said the same way", () => {
+    const t = task("PLG-5");
+    const runs = [1, 2, 3].map((i) => run({ role: "executor", taskId: t.id, startedAt: iso(i * 60 * MIN), endedAt: iso(i * 60 * MIN - MIN), outcome: "reported" }));
+    const events = of(decide(snap({ tasks: [t], runsToday: runs })), "journal").filter((j) => j.onceKey?.startsWith("day-limit:"));
+    expect(events.map((j) => j.text)).toEqual(["PLG-5: запуск исполнителя отложен до завтра — запусков исполнителя сегодня 3 из 3."]);
+  });
+
+  it("two reviewer runs refused for the provider's limit and one real check → the task stays in the review queue", () => {
+    // PLG-28: Codex refused, Claude returned it, the executor reworked, In Review again, Codex refused.
+    const t = inReview("PLG-28");
+    const runs = [
+      reviewer(t.id, iso(120 * MIN), { lastError: LIMIT, detail: LIMIT }),
+      reviewer(t.id, iso(110 * MIN), { outcome: "returned", provider: "claude", presetName: "Review Claude" }),
+      run({ role: "executor", taskId: t.id, startedAt: iso(100 * MIN), endedAt: iso(31 * MIN), outcome: "reported" }),
+      reviewer(t.id, iso(20 * MIN), { lastError: LIMIT, detail: LIMIT }),
+    ];
+    const s = snap({ tasks: [t], runsToday: runs, taskRuns: new Map([[t.id, runs]]) });
+    expect(buildQueue(s).map((q) => [q.task.key, q.kind])).toEqual([["PLG-28", "reviewer"]]);
+    const actions = decide(s);
+    // Codex is out for its limit: the check goes to Claude.
+    expect(of(actions, "launchReviewer")).toEqual([expect.objectContaining({ taskId: t.id, presetName: "Review Claude" })]);
+    expect(of(actions, "journal").some((j) => j.onceKey?.startsWith("day-limit:"))).toBe(false);
+    // A launch error is no work on the task either; three real checks are the limit.
+    const launchError = runs.map((r) => (r.lastError ? { ...r, lastError: null, detail: "запуск не удался: daemon busy" } : r));
+    expect(buildQueue(snap({ tasks: [t], runsToday: launchError, taskRuns: new Map([[t.id, launchError]]) }))).toHaveLength(1);
+    const real = runs.map((r) => (r.lastError ? { ...r, lastError: null, detail: "ветка исполнителя изменилась" } : r));
+    expect(buildQueue(snap({ tasks: [t], runsToday: real, taskRuns: new Map([[t.id, real]]) }))).toHaveLength(0);
+  });
+
+  it("two refused executor runs are still two failures: again tomorrow, with the reason", () => {
+    const t = task("PLG-5");
+    const runs = [1, 2].map((i) => run({ role: "executor", taskId: t.id, startedAt: iso(i * 30 * MIN), endedAt: iso(i * 30 * MIN), outcome: "failed", lastError: LIMIT }));
+    const events = of(decide(snap({ tasks: [t], runsToday: runs })), "journal").filter((j) => j.onceKey?.startsWith("day-limit:"));
+    expect(events.map((j) => j.text)).toEqual(["PLG-5: запуск исполнителя отложен до завтра — два запуска исполнителя сегодня не удались."]);
+  });
+
+  it("only tasks held by the daily limit in the queue → the sleep line names them", () => {
+    const a = inReview("PLG-2");
+    const b = inReview("PLG-28");
+    const runsA = [1, 2, 3].map((i) => reviewer(a.id, iso((40 + i) * MIN), { outcome: "returned" }));
+    const runsB = [1, 2].map((i) => reviewer(b.id, iso((5 + i) * MIN), { detail: "ветка исполнителя изменилась" }));
+    const s = snap({ tasks: [a, b], runsToday: [...runsA, ...runsB], taskRuns: new Map([[a.id, runsA], [b.id, runsB]]) });
+    const sleep = of(decide(s), "journal").filter((j) => j.event === "sleep").map((j) => j.text);
+    expect(sleep).toEqual(["Сон: работы нет до завтра — PLG-2, PLG-28 ждут дневного лимита."]);
+    // Without such tasks the line is as before.
+    expect(of(decide(snap({ tasks: [] })), "journal").filter((j) => j.event === "sleep").map((j) => j.text)).toEqual(["Сон: работы нет."]);
   });
 });
