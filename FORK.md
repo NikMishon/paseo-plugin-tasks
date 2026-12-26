@@ -21,7 +21,9 @@ Its tables (`relay_runs`, `relay_chain_state`, `relay_once`, `relay_resume`, and
 `relay_events`, the owner-message queue `relay_outbox` in `server/relay/outbox.ts`) are created with `CREATE TABLE IF NOT EXISTS` by `server/relay/state.ts`, outside
 `MIGRATIONS` and `FORK_COLUMNS`; a column added later to an own table gets its own `ALTER TABLE`
 there. Every relay launch takes its preset from `server/relay/choose.ts` (`choosePreset`), the
-one place to change when presets become per role with provider by quota (design §19a).
+one place to change when presets become per role with provider by quota (design §19a). It also
+remembers a provider's "usage limit" refusal for 30 minutes and sends fresh launches to another
+provider's preset meanwhile (`server/relay/provider-limit.ts`, PLG-36).
 relay.json `version: 2` is one board for every project (`server/relay/config.ts` reads it into one chain,
 `server/relay/board.ts` resolves the projects on each pass); `version: 1` chains are still read.
 Pause, resume and status live in `server/relay/control.ts` (pause state in `relay_chain_state`,

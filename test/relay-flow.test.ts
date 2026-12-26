@@ -181,13 +181,13 @@ describe("relay flow", () => {
   const agentSays = async (agentId: string, taskId: string, body: string) => {
     await domain.createComment({ taskId, body, notify: false, kind: "agent", authorName: `agent (${agentId})`, threadId: agentId });
   };
-  const turnEnds = async (agentId: string, text: string | null = null, kind: "completed" | "failed" = "completed") => {
+  const turnEnds = async (agentId: string, text: string | null = null, kind: "completed" | "failed" = "completed", error = "quota") => {
     const agent = fake.agents.get(agentId)!;
     agent.status = "idle";
     await server.fire("agent.turn_ended", {
       agent: { id: agentId, workspaceId: agent.workspaceId, parentAgentId: null, provider: agent.provider, cwd: tempDir, title: null },
       turnId: "t",
-      outcome: kind === "failed" ? { kind, error: { message: "quota" } } : { kind },
+      outcome: kind === "failed" ? { kind, error: { message: error } } : { kind },
       timeline: text ? [{ type: "assistant_message", text }] : [],
     });
   };
@@ -399,6 +399,30 @@ describe("relay flow", () => {
     expect(runs.map((r) => [r.attempt, r.outcome])).toEqual([[1, "failed"], [2, "failed"]]);
     expect(store.tasks.listLabelsForTask(work.id).map((l) => l.name)).not.toContain("approve");
     expect(notices).toHaveLength(0);
+  });
+
+  it("PLG-36: Codex refuses for its limit → one error in the feed, the next check goes to Claude with the reason in its launch event", async () => {
+    const { make } = board();
+    const a = make("A", "in_review");
+    const b = make("B", "in_review");
+    preset("Review Claude", "claude");
+    await writeConfig({ concurrency: 3, executors: { PLG: { preset: "Dev", reviewPresets: ["Review Codex", "Review Claude"] } } }, { maxAgents: 5 });
+    start();
+    await relay!.reconcileNow();
+    const first = fake.created.filter((c) => c.provider.startsWith("codex"));
+    expect(first).toHaveLength(2);
+    const limit = "You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 6:10 AM.";
+    for (const c of first) await turnEnds(c.agentId, null, "failed", limit);
+    await relay!.reconcileNow(); // both checks closed as failed
+    const c = make("C", "in_review");
+    await relay!.reconcileNow(); // retries of A and B, and C — none on Codex
+    expect(fake.created.filter((x) => x.provider.startsWith("codex"))).toHaveLength(2);
+    expect(fake.created.filter((x) => x.provider.startsWith("claude") && x.prompt.includes("Ты проверяющий"))).toHaveLength(3);
+    const errors = relay!.state.listEvents({ type: "error" });
+    expect(errors.map((e) => e.text)).toEqual([expect.stringMatching(/^Провайдер codex: лимит провайдера/)]);
+    const launch = relay!.state.listEvents({ type: "launch" }).find((e) => e.taskId === c.id)!;
+    expect(launch.text).toMatch(/^Проверка PLG-\d+: запущен «Review Claude» \(claude, круг 1\) — «Review Codex» пропущена: у codex лимит провайдера/);
+    expect([a.id, b.id].every((id) => relay!.state.listRunsForTask(id).filter((r) => r.role === "reviewer").length === 2)).toBe(true);
   });
 
   it("19d: two launch errors of the executor → Todo, no owner labels, no decision; tried again the next day (PLG-2 review round 1, defect 3)", async () => {

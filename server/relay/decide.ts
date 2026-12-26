@@ -8,6 +8,7 @@ import { isOwnerYes, ownerAnswerFor, parseBacklogPicks, parseFirstChoice, parseS
 import type { EventType, RelayRun, ResumeRow, RunOutcome } from "./state";
 
 export { nextReviewPreset, pickReviewPreset } from "./choose";
+import { isLimitRefusal, providerKey, providerLimits, PROVIDER_LIMIT_MINUTES } from "./provider-limit";
 import { dayKey, inWorkHours } from "./time";
 
 const WORKING = new Set(["running", "initializing"]);
@@ -113,9 +114,38 @@ export function decide(s: ChainSnapshot): Action[] {
     if (run.agentId) actions.push({ kind: "archiveAgent", runId: run.id, agentId: run.agentId, workspaceId: run.workspaceId, archiveOwnWorkspace: ownWorkspace });
   };
   const presetFor = (name: string) => s.presets.find((p) => p.name === name) ?? null;
+  // Providers that refused with "usage limit" (PLG-36): known before this pass, and with this pass's refusals.
+  const recentRuns = [...new Map([...[...s.taskRuns.values()].flat(), ...s.openRuns].map((r) => [r.id, r])).values()];
+  const openRefusals = new Set(s.openRuns.filter(isLimitRefusal).map((r) => r.id));
+  const limitsBefore = providerLimits(recentRuns.filter((r) => !openRefusals.has(r.id)), now);
+  const limits = providerLimits(recentRuns, now);
+  const limitReported = new Set<string>();
+  const chooseCtx = { chain, presets: s.presets, limits, timeZone: tz };
+  // A probe after the window is one launch: the rest of this pass treats the provider as out.
+  const launchedOn = (choice: { probe?: string }) => {
+    const limit = choice.probe ? limits.get(choice.probe) : undefined;
+    if (limit) limits.set(limit.provider, { ...limit, state: "out", why: "проба идёт" });
+  };
+  // A refusal for quota is the provider's, not the task's: one error per provider and window,
+  // the task's own line is a note.
+  const limitRefusal = (run: RelayRun, task: TaskView | undefined): boolean => {
+    if (!run.provider || !isLimitRefusal(run)) return false;
+    const provider = providerKey(run.provider);
+    const known = limitsBefore.get(provider)?.state === "out" || limitReported.has(provider);
+    limitReported.add(provider);
+    if (!known) {
+      journal(
+        `Провайдер ${provider}: лимит провайдера (${(run.lastError ?? run.detail ?? "").slice(0, 120)}). Следующие ${PROVIDER_LIMIT_MINUTES} мин свежие запуски — на заготовках других провайдеров, потом одна проба.`,
+        `provider-limit:${provider}:${run.id}`,
+        "error",
+        task?.id,
+      );
+    }
+    return true;
+  };
   // Every launch takes its preset from the one choice point (§19a).
   const choose = (request: PresetRequest) => {
-    const choice = choosePreset(request, { chain, presets: s.presets });
+    const choice = choosePreset(request, chooseCtx);
     return typeof choice === "string" ? null : choice;
   };
   const executorWorkspace = (taskId: string): string | null => {
@@ -191,6 +221,7 @@ export function decide(s: ChainSnapshot): Action[] {
     if (run.lastTurn === "failed" || agent?.status === "error") {
       const error = run.lastError ?? "ошибка хода";
       close(run, "failed", { detail: error });
+      limitRefusal(run, task);
       if (run.attempt < 2) {
         // The retry goes through the queue, so it obeys concurrency, maxAgents, hours and limits.
         setStatus(task, { status: "todo" });
@@ -298,7 +329,8 @@ export function decide(s: ChainSnapshot): Action[] {
       if (agent) archive(run, false);
       // One retry on the next preset, through the queue (limits apply); after two the queue waits for tomorrow.
       failedNow.add(task.id);
-      journal(`${task.key}: проверка не удалась (${why}).`, `review-failed:${run.id}`, "error", task.id);
+      const quota = limitRefusal(run, task);
+      journal(`${task.key}: проверка не удалась (${why}).`, `review-failed:${run.id}`, quota ? "note" : "error", task.id);
     };
     if (run.lastTurn === "failed" || agent?.status === "error") return fail(run.lastError ?? "ошибка хода");
     if (!agent) return fail("сессия проверяющего закрыта без вердикта");
@@ -365,6 +397,7 @@ export function decide(s: ChainSnapshot): Action[] {
     }
     const fail = (why: string) => {
       close(run, "failed", { detail: why });
+      limitRefusal(run, home);
       if (agent) archive(run, true);
       // The retry is launched below with the same limits as a first handoff.
       if (run.attempt < 2) {
@@ -571,6 +604,7 @@ export function decide(s: ChainSnapshot): Action[] {
       handoffOpen = true;
       const retry = handoffRetryOf;
       const choice = choose(retry ? { role: "handoff", attempt: 2, previous: retry.presetName } : { role: "handoff", attempt: 1 })!;
+      launchedOn(choice);
       actions.push({
         kind: "launchHandoff",
         presetName: choice.presetName,
@@ -623,7 +657,7 @@ export function decide(s: ChainSnapshot): Action[] {
       item.kind === "reviewer"
         ? { role: "reviewer", prefix: item.task.prefix, attempt, previous: failed.at(-1)?.presetName ?? null, avoidProvider: executorProviderFor(item.task) }
         : { role: "executor", prefix: item.task.prefix, attempt },
-      { chain, presets: s.presets },
+      chooseCtx,
     );
     if (choice === "no-project") {
       journal(`${item.task.key}: нет заготовки исполнителя для проекта ${item.task.prefix}.`, `nopreset:${item.task.id}:${today}`, "error", item.task.id);
@@ -659,6 +693,7 @@ export function decide(s: ChainSnapshot): Action[] {
       });
       if (item.task.id === s.state.firstTaskId) firstConsumed = true;
     }
+    launchedOn(choice);
     launchesLeft -= 1;
     launched += 1;
     chainWorking += 1;
